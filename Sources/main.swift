@@ -43,8 +43,8 @@ func requireFrontmost(_ expected:pid_t,probe:()->pid_t? = {frontmostApplication(
  throw Failure("系统 AX 前台焦点连续读取失败（已重读 10 次）；未发送，请保持桌面解锁后重试")
 }
 final class Node {
- let e:AXUIElement?;let role:String;let title:String;let value:String;let sub:String;let enabled:Bool;var children:[Node];weak var parent:Node?
- init(_ role:String,_ title:String="",_ value:String="",sub:String="",enabled:Bool=true,children:[Node]=[],e:AXUIElement?=nil){self.role=role;self.title=title;self.value=value;self.sub=sub;self.enabled=enabled;self.children=children;self.e=e;for c in children{c.parent=self}}
+ let e:AXUIElement?;let role:String;let title:String;let value:String;let sub:String;let enabled:Bool;let selected:Bool?;var children:[Node];weak var parent:Node?
+ init(_ role:String,_ title:String="",_ value:String="",sub:String="",enabled:Bool=true,selected:Bool?=nil,children:[Node]=[],e:AXUIElement?=nil){self.role=role;self.title=title;self.value=value;self.sub=sub;self.enabled=enabled;self.selected=selected;self.children=children;self.e=e;for c in children{c.parent=self}}
  var all:[Node]{[self]+children.flatMap{$0.all}}
 }
 func snapshot(_ e:AXUIElement, includeHistory:Bool = true)throws->Node {
@@ -52,7 +52,7 @@ func snapshot(_ e:AXUIElement, includeHistory:Bool = true)throws->Node {
  func visit(_ e:AXUIElement,_ depth:Int)throws->Node {
   count+=1;guard depth<100 && count<25000 else{throw Failure("辅助功能树超出安全边界")}
   guard let role=read(e,"AXRole") as? String else{throw Failure("辅助功能元素读取失败，取消本次快照")}
-  let n=Node(role,read(e,"AXTitle") as? String ?? "",read(e,"AXValue") as? String ?? "",sub:read(e,"AXSubrole") as? String ?? "",enabled:(read(e,"AXEnabled") as? Bool) ?? false,e:e)
+  let n=Node(role,read(e,"AXTitle") as? String ?? "",read(e,"AXValue") as? String ?? "",sub:read(e,"AXSubrole") as? String ?? "",enabled:(read(e,"AXEnabled") as? Bool) ?? false,selected:read(e,"AXSelected") as? Bool,e:e)
   let externalWeb = role == "AXWebArea" && !((read(e,"AXURL") as? URL)?.absoluteString ?? String(describing:read(e,"AXURL") ?? "" as CFString)).hasPrefix("app://-/")
   if !externalWeb && role != "AXStaticText" && (includeHistory || !(n.sub == "AXLandmarkRegion" && ["对话","Conversation"].contains(n.title))) {
    var raw:CFTypeRef?;let r=AXUIElementCopyAttributeValue(e,"AXChildren" as CFString,&raw)
@@ -63,8 +63,42 @@ func snapshot(_ e:AXUIElement, includeHistory:Bool = true)throws->Node {
  }
  return try visit(e,0)
 }
+let appNavigationNames:Set<String>=["应用导航","主导航","App navigation","Main navigation"]
+let pinnedSectionNames:Set<String>=["置顶","Pinned"]
+let pinnedListRoles:Set<String>=["AXList","AXOutline","AXTable"]
+let unpin:Set<String>=["取消置顶聊天","Unpin chat"]
+func pinnedSectionContainers(_ root:Node)->[Node] {
+ root.all.filter{$0.children.contains{$0.role=="AXButton" && pinnedSectionNames.contains($0.title)}}
+}
+func mostSpecific(_ candidates:[Node])->[Node] {
+ candidates.filter{candidate in
+  !candidates.contains{other in other !== candidate && other.all.contains{$0 === candidate}}
+ }
+}
 func sidebars(_ root:Node)->[Node] {
- root.all.filter{n in n.sub == "AXLandmarkComplementary" && n.all.contains{$0.sub == "AXLandmarkNavigation" && ["应用导航","App navigation"].contains($0.title)}}
+ let complementary=root.all.filter{$0.sub=="AXLandmarkComplementary"}
+ // 兼容 Codex 不同版本与本地化的导航标题，同时保留互补区域边界。
+ let named=complementary.filter{$0.all.contains{$0.sub=="AXLandmarkNavigation" && appNavigationNames.contains($0.title)}}
+ if named.count==1{return named}
+ if !named.isEmpty {
+  let pinned=named.filter{pinnedSectionContainers($0).count==1}
+  return mostSpecific(pinned.isEmpty ? named:pinned)
+ }
+ // 辅助功能树可能保留导航语义但改了标题；唯一包含置顶分组的区域优先。
+ let navigational=complementary.filter{$0.all.contains{$0.sub=="AXLandmarkNavigation"}}
+ if navigational.count==1{return navigational}
+ if !navigational.isEmpty {
+  let pinned=navigational.filter{pinnedSectionContainers($0).count==1}
+  if !pinned.isEmpty{return mostSpecific(pinned)}
+  return mostSpecific(navigational)
+ }
+ // 最后只在互补区域或明确导航区中寻找具有置顶按钮的唯一容器；不按窗口位置猜侧栏。
+ let pinned=complementary.filter{pinnedSectionContainers($0).count==1}
+ if !pinned.isEmpty{return mostSpecific(pinned)}
+ let navigation=root.all.filter{$0.sub=="AXLandmarkNavigation"}
+ if navigation.count==1{return navigation}
+ let pinnedNavigation=navigation.filter{pinnedSectionContainers($0).count==1}
+ return mostSpecific(pinnedNavigation)
 }
 // 仅操作窗口顶部明确标注“显示”的按钮，不点击首页，也不猜测通用切换按钮。
 // 悬停浮层即使已暴露置顶列表，也应固定展开，否则移开鼠标后列表会消失。
@@ -96,7 +130,6 @@ func revealSidebar(_ initial:Node,capture:()throws->Node,perform:(Node)throws->V
  }
  throw Failure("自动展开侧边栏后未确认固定展开状态，请手动点击顶部显示侧边栏后重试")
 }
-let unpin:Set<String>=["取消置顶聊天","Unpin chat"]
 let composerNames:Set<String>=["和 Codex 一起工作","随心输入","Work with Codex","Ask anything"]
 let sendNames:Set<String>=["发送","发送消息","发送提示","Send","Send message","Send prompt"]
 let stopNames:Set<String>=["停止","停止生成","停止响应","Stop","Stop generating","Stop response","排队","Queue"]
@@ -120,9 +153,9 @@ func pinnedTarget(_ item:Node)->Node? {
 func pins(_ root:Node)->Pins {
  let sides=sidebars(root)
  guard sides.count==1 else{return Pins(reliable:false,rows:[],reason:"无法唯一识别侧边栏")}
- let sections=sides[0].all.filter{$0.children.contains{["置顶","Pinned"].contains($0.title) && $0.role=="AXButton"}}
+ let sections=pinnedSectionContainers(sides[0])
  guard sections.count==1 else{return Pins(reliable:false,rows:[],reason:"无法唯一识别置顶分组")}
- let section=sections[0];let lists=section.all.filter{$0.role=="AXList"}
+ let section=sections[0];let lists=section.all.filter{pinnedListRoles.contains($0.role)}
  guard lists.count==1 else{return Pins(reliable:false,rows:[],reason:"置顶分组折叠或列表结构未知")}
  let rows=lists[0].children.compactMap(pinnedTarget)
  guard rows.count==lists[0].children.count else{return Pins(reliable:false,rows:[],reason:"置顶列表存在无法唯一关联标题与取消置顶控件的行")}
@@ -142,10 +175,16 @@ func limitedTargets(_ requested:[String],_ inventory:Pins)throws->[String] {
 func identity(_ root:Node)throws->String {
  let bar=try one(root.all.filter{$0.role=="AXToolbar" && ["聊天工具栏","Chat toolbar"].contains($0.title)},"当前活动会话工具栏不唯一")
  let labels=bar.all.filter{$0.role=="AXStaticText" && !$0.value.isEmpty}
- let title=try one(labels,"当前活动会话标题不唯一").value
- guard !title.isEmpty,root.title==title else{throw Failure("窗口与活动会话标题不一致")}
+ let title=root.title
+ guard !title.isEmpty,labels.contains(where:{$0.value==title}) else{throw Failure("窗口标题未在聊天工具栏中确认当前会话")}
  let side=sidebars(root)
- guard side.count==1,side[0].all.filter({$0.role=="AXButton" && $0.title==title}).count==1 else{throw Failure("会话在侧边栏不唯一，无法安全绑定身份")}
+ guard side.count==1 else{throw Failure("会话在侧边栏不唯一，无法安全绑定身份")}
+ let titleRows=side[0].all.filter{$0.role=="AXButton" && $0.title==title}
+ guard !titleRows.isEmpty else{throw Failure("当前会话标题未出现在侧边栏，无法安全绑定身份")}
+ if titleRows.count>1 {
+  let selected=titleRows.filter{$0.selected == true}
+  guard selected.count==1 else{throw Failure("当前活动会话标题有 \(titleRows.count) 个侧栏按钮，且无法唯一识别选中项（AXSelected：\(selected.count) 个）")}
+ }
  return title
 }
 struct Ready {let input:Node;let button:Node;let scope:Node}
@@ -261,6 +300,26 @@ func selfTest()throws {
  let section=Node("AXGroup",children:[Node("AXButton","置顶"),list])
  let root=Node("AXWindow",children:[Node("AXGroup",sub:"AXLandmarkComplementary",children:[Node("AXGroup","应用导航",sub:"AXLandmarkNavigation"),section])])
  try check(pins(root).reliable && pins(root).rows.count==1,"明确置顶状态")
+ let outlineRow=Node("AXGroup",children:[Node("AXButton","升级会话",children:[Node("AXButton","取消置顶聊天")])])
+ let outline=Node("AXOutline",children:[outlineRow])
+ let renamedSection=Node("AXGroup",children:[Node("AXButton","Pinned"),outline])
+ let renamedSidebar=Node("AXGroup",sub:"AXLandmarkComplementary",children:[Node("AXGroup","Codex 导航",sub:"AXLandmarkNavigation"),renamedSection])
+ let renamedRoot=Node("AXWindow",children:[renamedSidebar])
+ try check(sidebars(renamedRoot).count==1 && pins(renamedRoot).reliable && pins(renamedRoot).rows.first?.title=="升级会话","升级后导航标题变化及 AXOutline 置顶列表仍可识别")
+ let tableRow=Node("AXGroup",children:[Node("AXButton","表格目标",children:[Node("AXButton","取消置顶聊天")])])
+ let tableSection=Node("AXGroup",children:[Node("AXButton","Pinned"),Node("AXTable",children:[tableRow])])
+ let tableRoot=Node("AXWindow",children:[Node("AXGroup",sub:"AXLandmarkComplementary",children:[Node("AXGroup","主导航",sub:"AXLandmarkNavigation"),tableSection])])
+ try check(pins(tableRoot).reliable && pins(tableRoot).rows.first?.title=="表格目标","AXTable 置顶列表仍逐行验证取消置顶标记")
+ let unrelatedNavigation=Node("AXGroup",sub:"AXLandmarkComplementary",children:[Node("AXGroup","其它导航",sub:"AXLandmarkNavigation"),Node("AXButton","首页")])
+ let multipleRegions=Node("AXWindow",children:[unrelatedNavigation,renamedSidebar])
+ try check(sidebars(multipleRegions).count==1 && pins(multipleRegions).reliable,"多个导航区域中只选含明确置顶分组的侧栏")
+ let landmarklessSidebar=Node("AXGroup",sub:"AXLandmarkComplementary",children:[renamedSection])
+ let landmarklessRoot=Node("AXWindow",children:[landmarklessSidebar])
+ try check(sidebars(landmarklessRoot).count==1 && pins(landmarklessRoot).reliable,"互补区域缺少导航标记时按唯一置顶分组识别")
+ let secondPinnedRow=Node("AXButton","其它目标",children:[Node("AXButton","取消置顶聊天")])
+ let secondPinned=Node("AXGroup",sub:"AXLandmarkComplementary",children:[Node("AXGroup","另一个导航",sub:"AXLandmarkNavigation"),Node("AXGroup",children:[Node("AXButton","Pinned"),Node("AXList",children:[Node("AXGroup",children:[secondPinnedRow])])])])
+ let ambiguousSidebar=Node("AXWindow",children:[renamedSidebar,secondPinned])
+ try check(sidebars(ambiguousSidebar).count==2 && !pins(ambiguousSidebar).reliable,"多个候选置顶侧栏仍拒绝自动选择")
  let groupedTitle=Node("AXButton","新版会话")
  let groupedRow=Node("AXGroup",children:[Node("AXGroup","新版会话",children:[groupedTitle,Node("AXGroup",children:[Node("AXButton","取消置顶聊天"),Node("AXButton","更多")])])])
  let groupedList=Node("AXList",children:[groupedRow])
@@ -394,6 +453,19 @@ func selfTest()throws {
  try check(try identity(identified)=="测试会话","窗口工具栏侧边栏三方身份一致")
  side.children.append(Node("AXButton","测试会话"))
  do{_=try identity(identified);throw Failure("测试失败：重名身份")}catch let e as Failure{try check(!e.description.hasPrefix("测试失败"),"重名会话拒绝识别")}
+ let duplicateToolbar=Node("AXToolbar","聊天工具栏",children:[Node("AXStaticText","","升级后会话")])
+ let selectedSide=Node("AXGroup",sub:"AXLandmarkComplementary",children:[Node("AXGroup","主导航",sub:"AXLandmarkNavigation"),Node("AXButton","升级后会话",selected:true),Node("AXButton","升级后会话",selected:false)])
+ let selectedIdentity=Node("AXWindow","升级后会话",children:[duplicateToolbar,selectedSide])
+ try check(try identity(selectedIdentity)=="升级后会话","新版重复标题按钮按唯一 AXSelected 项确认当前会话")
+ let ambiguousSide=Node("AXGroup",sub:"AXLandmarkComplementary",children:[Node("AXGroup","主导航",sub:"AXLandmarkNavigation"),Node("AXButton","升级后会话",selected:true),Node("AXButton","升级后会话",selected:true)])
+ let ambiguousIdentity=Node("AXWindow","升级后会话",children:[duplicateToolbar,ambiguousSide])
+ do{_=try identity(ambiguousIdentity);throw Failure("测试失败：多个选中项身份")}catch let e as Failure{try check(e.description.contains("AXSelected：2 个"),"侧栏有多个同名选中项时拒绝身份")}
+ let repeatedTitleToolbar=Node("AXToolbar","聊天工具栏",children:[Node("AXStaticText","","新版重复标题"),Node("AXStaticText","","新版重复标题"),Node("AXStaticText","","Codex")])
+ let repeatedTitleSide=Node("AXGroup",sub:"AXLandmarkComplementary",children:[Node("AXGroup","主导航",sub:"AXLandmarkNavigation"),Node("AXButton","新版重复标题")])
+ let repeatedToolbarTitle=Node("AXWindow","新版重复标题",children:[repeatedTitleToolbar,repeatedTitleSide])
+ try check(try identity(repeatedToolbarTitle)=="新版重复标题","新版工具栏重复同一会话标题仍按窗口标题确认")
+ let wrongToolbarTitle=Node("AXWindow","新版重复标题",children:[Node("AXToolbar","聊天工具栏",children:[Node("AXStaticText","","其它会话")]),repeatedTitleSide])
+ do{_=try identity(wrongToolbarTitle);throw Failure("测试失败：工具栏标题不匹配")}catch let e as Failure{try check(e.description.contains("窗口标题未在聊天工具栏中确认"),"工具栏缺少窗口标题时拒绝绑定")}
 
 }
 func desktopProblem(_ session:[String:Any]?)->String? {
