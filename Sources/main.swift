@@ -174,9 +174,14 @@ func limitedTargets(_ requested:[String],_ inventory:Pins)throws->[String] {
 }
 func identity(_ root:Node)throws->String {
  let bar=try one(root.all.filter{$0.role=="AXToolbar" && ["聊天工具栏","Chat toolbar"].contains($0.title)},"当前活动会话工具栏不唯一")
- let labels=bar.all.filter{$0.role=="AXStaticText" && !$0.value.isEmpty}
  let title=root.title
- guard !title.isEmpty,labels.contains(where:{$0.value==title}) else{throw Failure("窗口标题未在聊天工具栏中确认当前会话")}
+ // 新版将可编辑的会话标题暴露为弹出按钮，旧版使用静态文本。
+ let toolbarNodes=bar.all
+ let titleButtons=toolbarNodes.filter{$0.role=="AXPopUpButton" && $0.title==title}
+ let matchingText=toolbarNodes.contains{$0.role=="AXStaticText" && $0.value==title}
+ guard !title.isEmpty,titleButtons.count<=1,(titleButtons.count==1 || matchingText) else{
+  throw Failure("窗口标题未在聊天工具栏中确认当前会话")
+ }
  let side=sidebars(root)
  guard side.count==1 else{throw Failure("会话在侧边栏不唯一，无法安全绑定身份")}
  let titleRows=side[0].all.filter{$0.role=="AXButton" && $0.title==title}
@@ -466,6 +471,22 @@ func selfTest()throws {
  try check(try identity(repeatedToolbarTitle)=="新版重复标题","新版工具栏重复同一会话标题仍按窗口标题确认")
  let wrongToolbarTitle=Node("AXWindow","新版重复标题",children:[Node("AXToolbar","聊天工具栏",children:[Node("AXStaticText","","其它会话")]),repeatedTitleSide])
  do{_=try identity(wrongToolbarTitle);throw Failure("测试失败：工具栏标题不匹配")}catch let e as Failure{try check(e.description.contains("窗口标题未在聊天工具栏中确认"),"工具栏缺少窗口标题时拒绝绑定")}
+ func popupTitlePage(_ titles:[String])->Node {
+  let toolbar=Node("AXToolbar","聊天工具栏",children:titles.map{Node("AXPopUpButton",$0)})
+  let sidebar=Node("AXGroup",sub:"AXLandmarkComplementary",children:[
+   Node("AXGroup","应用导航",sub:"AXLandmarkNavigation"),Node("AXButton","测试会话")
+  ])
+  return Node("AXWindow","测试会话",children:[toolbar,sidebar])
+ }
+ try check(try identity(popupTitlePage(["测试会话"]))=="测试会话","新版工具栏弹出按钮可确认会话标题")
+ for titles in [["其它会话"],["测试会话","测试会话"]] {
+  do {
+   _=try identity(popupTitlePage(titles))
+   throw Failure("测试失败：接受了不匹配或重复的标题按钮")
+  } catch let error as Failure {
+   try check(error.description.contains("窗口标题未在聊天工具栏中确认"),"弹出按钮不匹配或重复时拒绝绑定")
+  }
+ }
 
 }
 func desktopProblem(_ session:[String:Any]?)->String? {
@@ -596,6 +617,26 @@ func run()throws->Int32 {
    log("自动展开侧边栏",["说明":"已点击顶部显示侧边栏，等待固定侧栏加载；未发送消息"])
   })
  }
+ // 切换会话时窗口标题、工具栏和正文可能分别刷新，重读直到同一份快照能确认目标。
+ func targetPage(_ title:String,history:Bool)throws->Node {
+  for attempt in 0..<5 {
+   try requireInteractiveDesktop()
+   try requireFrontmost(app.processIdentifier)
+   guard let focused=read(ax,"AXFocusedWindow"),CFEqual(focused,window) else{
+    throw Failure("加载目标期间焦点窗口改变")
+   }
+   let page=try get(history)
+   do {
+    let actual=try identity(page)
+    guard actual==title else{throw Failure("切换后仍为会话「\(actual)」，禁止操作")}
+    return page
+   } catch {
+    if attempt==4 {throw error}
+    pause(0.5)
+   }
+  }
+  throw Failure("未能确认目标会话")
+ }
  var initial=try get(false)
  if isPreflight {log("检查通过",["项目":"应用窗口与辅助功能读取","详情":"已读取焦点窗口的辅助功能树"])}
  var p=current ? Pins(reliable:false,rows:[],reason:"仅当前会话限定，未枚举置顶目标") : pins(initial)
@@ -643,17 +684,21 @@ func run()throws->Int32 {
     for _ in 0..<3 where !fresh.reliable {
      pause(0.3);page=try get(false);fresh=pins(page)
     }
-    guard fresh.reliable else{throw Failure("置顶列表读取仍不可靠，跳过") }
+    guard fresh.reliable else{throw Failure("置顶列表读取仍不可靠：\(fresh.reason)") }
     let row=try one(fresh.rows.filter{$0.title==title},"目标已取消置顶或不唯一")
     guard !row.all.contains(where:{$0.sub=="AXApplicationStatus" && ["处理中","In progress"].contains($0.title)}) else{throw Failure("侧边栏显示任务运行中")}
     if (try? identity(page)) != title {
+     try requireFrontmost(app.processIdentifier)
+     guard let focused=read(ax,"AXFocusedWindow"),CFEqual(focused,window) else{
+      throw Failure("切换目标前焦点窗口改变")
+     }
      try press(row)
-     for _ in 0..<8 {pause(0.25);page=try get(false);if (try? identity(page))==title{break}}
+     pause(0.25)
+     page=try targetPage(title,history:false)
     }
    }
    guard try identity(page)==title else{throw Failure("切换后会话身份不符，禁止操作")}
-   page=try get()
-   guard try identity(page)==title else{throw Failure("加载完整目标后身份发生变化")}
+   page=try targetPage(title,history:true)
    let checkedReady:Ready
    do{checkedReady=try waitForReadyTarget(title,initial:page,allowDisabledSend:schedulingPreflight,capture:{
     try requireInteractiveDesktop()
@@ -661,7 +706,7 @@ func run()throws->Int32 {
     guard let focused=read(ax,"AXFocusedWindow"),CFEqual(focused,window) else{throw Failure("等待期间焦点窗口改变")}
     page=try get();return page
    },waitForDisabledSend:args.contains("--run-now"))}catch{
-    log("目标输入框诊断",["会话":title,"输入框":page.all.filter{["AXTextArea","AXTextField"].contains($0.role)}.map{["标签":$0.title,"恰好继续":exact($0.value),"字符数":$0.value.count] as [String:Any]},"主区域数":page.all.filter{$0.sub=="AXLandmarkMain"}.count])
+    log("目标输入框诊断",["会话":title,"窗口标题":page.title,"输入框":page.all.filter{["AXTextArea","AXTextField"].contains($0.role)}.map{["标签":$0.title,"恰好继续":exact($0.value),"字符数":$0.value.count] as [String:Any]},"主区域数":page.all.filter{$0.sub=="AXLandmarkMain"}.count])
     throw error
    }
    // 只读测试也校验正式执行的焦点条件，不能把后台可读误报为可发送。
