@@ -43,8 +43,8 @@ func requireFrontmost(_ expected:pid_t,probe:()->pid_t? = {frontmostApplication(
  throw Failure("系统 AX 前台焦点连续读取失败（已重读 10 次）；未发送，请保持桌面解锁后重试")
 }
 final class Node {
- let e:AXUIElement?;let role:String;let title:String;let value:String;let sub:String;let enabled:Bool;let selected:Bool?;var children:[Node];weak var parent:Node?
- init(_ role:String,_ title:String="",_ value:String="",sub:String="",enabled:Bool=true,selected:Bool?=nil,children:[Node]=[],e:AXUIElement?=nil){self.role=role;self.title=title;self.value=value;self.sub=sub;self.enabled=enabled;self.selected=selected;self.children=children;self.e=e;for c in children{c.parent=self}}
+ let e:AXUIElement?;let role:String;let title:String;let value:String;let sub:String;let enabled:Bool;let selected:Bool?;let expanded:Bool?;var children:[Node];weak var parent:Node?
+ init(_ role:String,_ title:String="",_ value:String="",sub:String="",enabled:Bool=true,selected:Bool?=nil,expanded:Bool?=nil,children:[Node]=[],e:AXUIElement?=nil){self.role=role;self.title=title;self.value=value;self.sub=sub;self.enabled=enabled;self.selected=selected;self.expanded=expanded;self.children=children;self.e=e;for c in children{c.parent=self}}
  var all:[Node]{[self]+children.flatMap{$0.all}}
 }
 func snapshot(_ e:AXUIElement, includeHistory:Bool = true)throws->Node {
@@ -52,7 +52,9 @@ func snapshot(_ e:AXUIElement, includeHistory:Bool = true)throws->Node {
  func visit(_ e:AXUIElement,_ depth:Int)throws->Node {
   count+=1;guard depth<100 && count<25000 else{throw Failure("辅助功能树超出安全边界")}
   guard let role=read(e,"AXRole") as? String else{throw Failure("辅助功能元素读取失败，取消本次快照")}
-  let n=Node(role,read(e,"AXTitle") as? String ?? "",read(e,"AXValue") as? String ?? "",sub:read(e,"AXSubrole") as? String ?? "",enabled:(read(e,"AXEnabled") as? Bool) ?? false,selected:read(e,"AXSelected") as? Bool,e:e)
+  let title=read(e,"AXTitle") as? String ?? ""
+  let expanded=role=="AXButton" && pinnedSectionNames.contains(title) ? read(e,"AXExpanded") as? Bool:nil
+  let n=Node(role,title,read(e,"AXValue") as? String ?? "",sub:read(e,"AXSubrole") as? String ?? "",enabled:(read(e,"AXEnabled") as? Bool) ?? false,selected:read(e,"AXSelected") as? Bool,expanded:expanded,e:e)
   let externalWeb = role == "AXWebArea" && !((read(e,"AXURL") as? URL)?.absoluteString ?? String(describing:read(e,"AXURL") ?? "" as CFString)).hasPrefix("app://-/")
   if !externalWeb && role != "AXStaticText" && (includeHistory || !(n.sub == "AXLandmarkRegion" && ["对话","Conversation"].contains(n.title))) {
    var raw:CFTypeRef?;let r=AXUIElementCopyAttributeValue(e,"AXChildren" as CFString,&raw)
@@ -67,8 +69,19 @@ let appNavigationNames:Set<String>=["应用导航","主导航","App navigation",
 let pinnedSectionNames:Set<String>=["置顶","Pinned"]
 let pinnedListRoles:Set<String>=["AXList","AXOutline","AXTable"]
 let unpin:Set<String>=["取消置顶聊天","Unpin chat"]
-func pinnedSectionContainers(_ root:Node)->[Node] {
- root.all.filter{$0.children.contains{$0.role=="AXButton" && pinnedSectionNames.contains($0.title)}}
+func pinnedSections(_ root:Node)->[(container:Node,toggle:Node)] {
+ let nodes=root.all
+ return nodes.compactMap { button in
+  guard button.role=="AXButton",pinnedSectionNames.contains(button.title),let parent=button.parent else{return nil}
+  // 新版把置顶按钮放进同名标题，列表仍在标题同级的分组内。
+  if parent.role=="AXHeading" {
+   guard parent.title==button.title,let section=parent.parent,section.role=="AXGroup",
+         nodes.contains(where:{$0 === section}) else{return nil}
+   return (section,button)
+  }
+  guard nodes.contains(where:{$0 === parent}) else{return nil}
+  return (parent,button)
+ }
 }
 func mostSpecific(_ candidates:[Node])->[Node] {
  candidates.filter{candidate in
@@ -81,23 +94,23 @@ func sidebars(_ root:Node)->[Node] {
  let named=complementary.filter{$0.all.contains{$0.sub=="AXLandmarkNavigation" && appNavigationNames.contains($0.title)}}
  if named.count==1{return named}
  if !named.isEmpty {
-  let pinned=named.filter{pinnedSectionContainers($0).count==1}
+  let pinned=named.filter{pinnedSections($0).count==1}
   return mostSpecific(pinned.isEmpty ? named:pinned)
  }
  // 辅助功能树可能保留导航语义但改了标题；唯一包含置顶分组的区域优先。
  let navigational=complementary.filter{$0.all.contains{$0.sub=="AXLandmarkNavigation"}}
  if navigational.count==1{return navigational}
  if !navigational.isEmpty {
-  let pinned=navigational.filter{pinnedSectionContainers($0).count==1}
+  let pinned=navigational.filter{pinnedSections($0).count==1}
   if !pinned.isEmpty{return mostSpecific(pinned)}
   return mostSpecific(navigational)
  }
  // 最后只在互补区域或明确导航区中寻找具有置顶按钮的唯一容器；不按窗口位置猜侧栏。
- let pinned=complementary.filter{pinnedSectionContainers($0).count==1}
+ let pinned=complementary.filter{pinnedSections($0).count==1}
  if !pinned.isEmpty{return mostSpecific(pinned)}
  let navigation=root.all.filter{$0.sub=="AXLandmarkNavigation"}
  if navigation.count==1{return navigation}
- let pinnedNavigation=navigation.filter{pinnedSectionContainers($0).count==1}
+ let pinnedNavigation=navigation.filter{pinnedSections($0).count==1}
  return mostSpecific(pinnedNavigation)
 }
 // 仅操作窗口顶部明确标注“显示”的按钮，不点击首页，也不猜测通用切换按钮。
@@ -135,7 +148,10 @@ let sendNames:Set<String>=["发送","发送消息","发送提示","Send","Send m
 let stopNames:Set<String>=["停止","停止生成","停止响应","Stop","Stop generating","Stop response","排队","Queue"]
 func exact(_ s:String)->Bool{s.trimmingCharacters(in:.whitespacesAndNewlines)=="继续"}
 func one(_ list:[Node],_ reason:String)throws->Node{guard list.count==1 else{throw Failure("\(reason)：找到 \(list.count) 个")};return list[0]}
-struct Pins {let reliable:Bool;let rows:[Node];let reason:String}
+struct Pins {
+ let reliable:Bool;let rows:[Node];let reason:String
+ var collapsedToggle:Node? = nil
+}
 func pinnedTarget(_ item:Node)->Node? {
  let markers=item.all.filter{$0.role=="AXButton" && unpin.contains($0.title)}
  guard markers.count==1 else{return nil}
@@ -153,18 +169,38 @@ func pinnedTarget(_ item:Node)->Node? {
 func pins(_ root:Node)->Pins {
  let sides=sidebars(root)
  guard sides.count==1 else{return Pins(reliable:false,rows:[],reason:"无法唯一识别侧边栏")}
- let sections=pinnedSectionContainers(sides[0])
+ let sections=pinnedSections(sides[0])
  guard sections.count==1 else{return Pins(reliable:false,rows:[],reason:"无法唯一识别置顶分组")}
- let section=sections[0];let lists=section.all.filter{pinnedListRoles.contains($0.role)}
- guard lists.count==1 else{return Pins(reliable:false,rows:[],reason:"置顶分组折叠或列表结构未知")}
+ let (section,toggle)=sections[0]
+ let lists=section.all.filter{pinnedListRoles.contains($0.role)}
+ if lists.isEmpty,toggle.expanded==false {
+  return Pins(reliable:false,rows:[],reason:"置顶分组已折叠",collapsedToggle:toggle.enabled ? toggle:nil)
+ }
+ guard lists.count==1 else{return Pins(reliable:false,rows:[],reason:"置顶分组内无法唯一识别会话列表（找到 \(lists.count) 个）")}
  let rows=lists[0].children.compactMap(pinnedTarget)
  guard rows.count==lists[0].children.count else{return Pins(reliable:false,rows:[],reason:"置顶列表存在无法唯一关联标题与取消置顶控件的行")}
  guard rows.allSatisfy({!$0.title.isEmpty}) else{return Pins(reliable:false,rows:[],reason:"置顶列表存在空会话标题")}
  guard Set(rows.map{$0.title}).count==rows.count else{return Pins(reliable:false,rows:[],reason:"置顶列表存在重名会话")}
  return Pins(reliable:true,rows:rows,reason:"置顶分组内每一行均有明确取消置顶按钮")
 }
+func readPinnedPage(_ initial:Node,retries:Int,capture:()throws->Node,
+                    expand:((Node)throws->Void)?,wait:()->Void = {pause(0.3)})throws->(page:Node,inventory:Pins) {
+ var page=initial
+ var inventory=pins(page)
+ var expanded=false
+ for _ in 0..<retries where !inventory.reliable {
+  if !expanded,let expand=expand,let toggle=inventory.collapsedToggle {
+   try expand(toggle)
+   expanded=true
+  }
+  wait()
+  page=try capture()
+  inventory=pins(page)
+ }
+ return (page,inventory)
+}
 func limitedTargets(_ requested:[String],_ inventory:Pins)throws->[String] {
- guard inventory.reliable else{throw Failure("限定目标要求可靠识别置顶列表，不允许降级")}
+ guard inventory.reliable else{throw Failure("限定目标无法从置顶列表核验：\(inventory.reason)")}
  var selected:[String]=[]
  for title in requested {
   guard inventory.rows.filter({$0.title==title}).count==1 else{throw Failure("限定目标不是唯一可确认的置顶会话：\(title)")}
@@ -334,6 +370,34 @@ func selfTest()throws {
  groupedList.children.append(duplicateGroupedRow)
  try check(!pins(groupedRoot).reliable && pins(groupedRoot).reason.contains("重名"),"新版置顶结构仍拒绝重名会话")
  groupedList.children.removeLast()
+ func headingPage(expanded:Bool?,lists:[Node])->Node {
+  let toggle=Node("AXButton","置顶",expanded:expanded)
+  let heading=Node("AXHeading","置顶",children:[toggle])
+  let section=Node("AXGroup",children:[heading,Node("AXGroup",children:lists)])
+  let recent=Node("AXGroup",children:[Node("AXList",children:[Node("AXButton","普通会话")])])
+  return Node("AXWindow",children:[Node("AXGroup",sub:"AXLandmarkComplementary",children:[section,recent])])
+ }
+ let headingList=Node("AXList",children:[Node("AXGroup",children:[Node("AXButton","预约会话",children:[Node("AXButton","取消置顶聊天")])])])
+ let headingOpen=headingPage(expanded:true,lists:[headingList])
+ try check(try limitedTargets(["预约会话"],pins(headingOpen))==["预约会话"],"新版标题内的置顶按钮关联同组列表，忽略普通会话列表")
+ let ambiguousHeading=headingPage(expanded:true,lists:[Node("AXList"),Node("AXList")])
+ try check(!pins(ambiguousHeading).reliable && pins(ambiguousHeading).collapsedToggle==nil,"新版置顶分组有多个列表时拒绝猜测")
+ let headingClosed=headingPage(expanded:false,lists:[])
+ var pinActions=0
+ var pinCaptures=0
+ let reopened=try readPinnedPage(headingClosed,retries:5,capture:{
+  pinCaptures+=1
+  return pinCaptures==1 ? headingClosed:headingOpen
+ },expand:{toggle in
+  try check(toggle.title=="置顶" && toggle.expanded==false,"只操作明确折叠的置顶按钮")
+  pinActions+=1
+ },wait:{})
+ try check(pinActions==1 && pinCaptures==2 && reopened.inventory.reliable,"展开置顶组后从最新快照核验且只点击一次")
+ let readOnly=try readPinnedPage(headingClosed,retries:1,capture:{headingClosed},expand:nil,wait:{})
+ try check(!readOnly.inventory.reliable && readOnly.inventory.reason=="置顶分组已折叠","只读诊断准确报告折叠状态")
+ let unknownHeading=headingPage(expanded:nil,lists:[])
+ let unknown=try readPinnedPage(unknownHeading,retries:1,capture:{unknownHeading},expand:{_ in pinActions+=1},wait:{})
+ try check(!unknown.inventory.reliable && pinActions==1,"展开状态未知且缺少列表时不点击")
  let show=Node("AXButton","显示侧边栏")
  let banner=Node("AXGroup",sub:"AXLandmarkBanner",children:[show])
  let folded=Node("AXWindow",children:[banner,Node("AXGroup",sub:"AXLandmarkComplementary",children:[Node("AXGroup","应用导航",sub:"AXLandmarkNavigation"),Node("AXButton","首页")])])
@@ -617,6 +681,21 @@ func run()throws->Int32 {
    log("自动展开侧边栏",["说明":"已点击顶部显示侧边栏，等待固定侧栏加载；未发送消息"])
   })
  }
+ func expandPinnedSection(_ toggle:Node)throws {
+  try requireInteractiveDesktop()
+  try requireFrontmost(app.processIdentifier)
+  guard let focused=read(ax,"AXFocusedWindow"),CFEqual(focused,window) else{
+   throw Failure("展开置顶分组前焦点窗口改变")
+  }
+  guard let element=toggle.e,read(element,"AXRole") as? String=="AXButton",
+        let title=read(element,"AXTitle") as? String,pinnedSectionNames.contains(title),
+        let expanded=read(element,"AXExpanded") as? Bool,
+        read(element,"AXEnabled") as? Bool==true else{throw Failure("无法重新确认置顶分组展开按钮")}
+  if expanded{return}
+  try press(toggle)
+  log("自动展开置顶分组",["说明":"已点击明确处于折叠状态的置顶按钮，等待列表加载"])
+ }
+ let expandPins:((Node)throws->Void)?=args.contains("--inspect") ? nil:expandPinnedSection
  // 切换会话时窗口标题、工具栏和正文可能分别刷新，重读直到同一份快照能确认目标。
  func targetPage(_ title:String,history:Bool)throws->Node {
   for attempt in 0..<5 {
@@ -639,11 +718,11 @@ func run()throws->Int32 {
  }
  var initial=try get(false)
  if isPreflight {log("检查通过",["项目":"应用窗口与辅助功能读取","详情":"已读取焦点窗口的辅助功能树"])}
- var p=current ? Pins(reliable:false,rows:[],reason:"仅当前会话限定，未枚举置顶目标") : pins(initial)
- if !current {
-  for _ in 0..<5 where !p.reliable {
-   pause(0.3);initial=try get(false);p=pins(initial)
-  }
+ let p:Pins
+ if current {
+  p=Pins(reliable:false,rows:[],reason:"仅当前会话限定，未枚举置顶目标")
+ }else{
+  (initial,p)=try readPinnedPage(initial,retries:5,capture:{try get(false)},expand:expandPins)
  }
  if schedulingPreflight {
   guard p.reliable else{throw Failure("预约前无法可靠识别置顶列表：\(p.reason)。请展开侧边栏和置顶分组，确保会话标题唯一后重试；预约不会降级到其它会话")}
@@ -651,7 +730,12 @@ func run()throws->Int32 {
   log("检查通过",["项目":"置顶目标列表","详情":"可靠识别 \(p.rows.count) 个置顶会话，接下来逐个检查提交条件"])
  }
  let originalTitle=isPreflight ? try? identity(initial):nil
- log(current ? "仅当前会话限定，未扫描置顶会话" : (p.reliable ? "已可靠识别置顶会话":"无法可靠识别置顶，降级当前活动会话"),["原因":p.reason,"置顶会话":p.rows.map{$0.title}])
+ let inventoryEvent:String
+ if current {inventoryEvent="仅当前会话限定，未扫描置顶会话"}
+ else if p.reliable {inventoryEvent="已可靠识别置顶会话"}
+ else if !pinnedTitles.isEmpty || args.contains("--inspect") {inventoryEvent="无法可靠识别置顶会话"}
+ else {inventoryEvent="无法可靠识别置顶，降级当前活动会话"}
+ log(inventoryEvent,["原因":p.reason,"置顶会话":p.rows.map{$0.title}])
  if args.contains("--inspect") {
   let diagnostic=try get()
   if inspectPreflight {
@@ -680,10 +764,8 @@ func run()throws->Int32 {
   do {
    var page=try get(false)
    if !current && p.reliable {
-    var fresh=pins(page)
-    for _ in 0..<3 where !fresh.reliable {
-     pause(0.3);page=try get(false);fresh=pins(page)
-    }
+    let fresh:Pins
+    (page,fresh)=try readPinnedPage(page,retries:3,capture:{try get(false)},expand:expandPins)
     guard fresh.reliable else{throw Failure("置顶列表读取仍不可靠：\(fresh.reason)") }
     let row=try one(fresh.rows.filter{$0.title==title},"目标已取消置顶或不唯一")
     guard !row.all.contains(where:{$0.sub=="AXApplicationStatus" && ["处理中","In progress"].contains($0.title)}) else{throw Failure("侧边栏显示任务运行中")}
