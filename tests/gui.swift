@@ -1,10 +1,11 @@
-import Cocoa
 import ApplicationServices
-func a(_ e:AXUIElement,_ k:String)->CFTypeRef?{var v:CFTypeRef?;return AXUIElementCopyAttributeValue(e,k as CFString,&v) == .success ? v:nil}
-let app=NSRunningApplication.runningApplications(withBundleIdentifier:"com.openai.codex").first!
-let root=AXUIElementCreateApplication(app.processIdentifier)
-AXUIElementSetMessagingTimeout(root,2)
-for k in ["AXManualAccessibility","AXEnhancedUserInterface"]{let r=AXUIElementSetAttributeValue(root,k as CFString,kCFBooleanTrue);print(k,r.rawValue)}
-func find(_ e:AXUIElement,_ title:String)->AXUIElement?{if a(e,"AXTitle") as? String == title  {return e};for c in a(e,"AXChildren") as? [AXUIElement] ?? [] {if let x=find(c,title){return x}};return nil}
-app.activate();Thread.sleep(forTimeInterval:0.5)
-if CommandLine.arguments.count>1,let e=find(root,CommandLine.arguments[1]){print("操作",CommandLine.arguments[1],AXUIElementPerformAction(e,kAXPressAction as CFString).rawValue)}
+// 仅验证测试环境，不激活窗口、不写入界面、不按任意标题点击。
+import Cocoa
+
+guard CommandLine.arguments.count == 1 else {
+  print("已停用按控件标题点击的测试入口。请使用 --inspect 进行只读诊断。")
+  exit(2)
+}
+let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex")
+print("应用实例数", apps.count, "辅助功能权限", AXIsProcessTrusted())
+exit(apps.count == 1 && AXIsProcessTrusted() ? 0 : 2)

@@ -1,0 +1,66 @@
+import ApplicationServices
+import Cocoa
+
+struct Ready {
+  let input: Node
+  let button: Node
+  let scope: Node
+}
+func ready(_ root: Node, allowDisabledSend: Bool = false) throws -> Ready {
+  let mains = root.all.filter { $0.sub == "AXLandmarkMain" }
+  guard mains.count == 1 else { throw Failure("主内容区域不唯一") }
+  let main = mains[0]
+  let input = try one(
+    main.all.filter { $0.role == "AXTextArea" && composerNames.contains($0.title) },
+    "消息 composer 不唯一")
+  guard exact(input.value) else { throw Failure("composer 草稿不是恰好为继续") }
+  guard input.enabled else { throw Failure("composer 被禁用或状态无法读取") }
+  var parent = input.parent
+  var scope: Node?
+  while let p = parent, p !== main {
+    if p.all.contains(where: {
+      $0.role == "AXButton" && (sendNames.contains($0.title) || stopNames.contains($0.title))
+    }) {
+      scope = p
+      break
+    }
+    parent = p.parent
+  }
+  guard let scope = scope else { throw Failure("composer 周围没有可确认的发送按钮") }
+  guard !scope.all.contains(where: { $0.role == "AXButton" && stopNames.contains($0.title) }) else {
+    throw Failure("会话正在执行或显示排队按钮")
+  }
+  guard scope.all.filter({ $0.role == "AXTextArea" }).count == 1 else {
+    throw Failure("发送区域有多个文本框")
+  }
+  let button = try one(
+    scope.all.filter { $0.role == "AXButton" && sendNames.contains($0.title) }, "发送按钮不唯一")
+  guard button.enabledKnown else { throw Failure("发送按钮状态无法读取") }
+  guard allowDisabledSend || button.enabled else { throw Failure("发送按钮不可用") }
+  return Ready(input: input, button: button, scope: scope)
+}
+// 标题先更新不代表该会话的草稿与发送区域已经恢复。有限重读，不写入草稿。
+func waitForReadyTarget(
+  _ title: String, initial: Node, allowDisabledSend: Bool = false,
+  capture: () throws -> Node, wait: (TimeInterval) -> Void = { pause($0) }
+) throws -> Ready {
+  var page = initial
+  // 部分版本将输入框放在“对话”区域内，轻量快照会剪掉整个区域。
+  // 仅在未找到输入框时补取完整快照，保留身份、唯一性和草稿检查。
+  if !page.all.contains(where: { $0.role == "AXTextArea" && composerNames.contains($0.title) }) {
+    guard try identity(page) == title else { throw Failure("等待输入框恢复期间会话身份改变，禁止操作") }
+    page = try capture()
+  }
+  // 这里只等待切换时的空输入框和占位文字。禁用按钮由整轮队列处理。
+  for delay in [0.25, 0.5, 1.0] {
+    guard try identity(page) == title else { throw Failure("等待输入框恢复期间会话身份改变，禁止操作") }
+    let inputs = page.all.filter { $0.role == "AXTextArea" && composerNames.contains($0.title) }
+    guard inputs.count == 1 else { break }
+    let text = inputs[0].value.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !text.isEmpty && !composerNames.contains(text) { break }
+    wait(delay)
+    page = try capture()
+  }
+  guard try identity(page) == title else { throw Failure("等待输入框恢复期间会话身份改变，禁止操作") }
+  return try ready(page, allowDisabledSend: allowDisabledSend)
+}

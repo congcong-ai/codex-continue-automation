@@ -1,0 +1,26 @@
+name: macOS 无发送回归
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 检查入口脚本
+        run: |
+          for script in install.sh codex-continue.sh scripts/runtime.sh; do
+            bash -n "$script"
+          done
+      - name: 构建并校验双架构签名
+        run: |
+          ./install.sh --universal
+          lipo bin/codex-continue -verify_arch x86_64 arm64
+          codesign --verify --all-architectures bin/codex-continue
+      - name: 运行原生模拟测试和 Python 回归
+        run: |
+          ./codex-continue.sh --self-test
+          python3 -B -m unittest discover -s tests -p 'test_*.py'

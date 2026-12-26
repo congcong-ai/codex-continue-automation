@@ -1,20 +1,31 @@
-#!/usr/bin/env python3
-"""使用北京时间和 24 小时制的一次性终端预约。"""
+"""使用北京时间和 24 小时制的一次性前台或后台预约。"""
+
 import datetime as dt
 import json
 import os
-from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
+import threading
 import time
+import uuid
+from contextlib import ExitStack
+from pathlib import Path
+
+from automation import cli
+from automation import storage as db
+from automation.macos import Power, background_permission, bootstrap, notification
 
 BASE = Path(__file__).resolve().parent
-BEIJING = dt.timezone(dt.timedelta(hours=8), '北京时间')
+BEIJING = dt.timezone(dt.timedelta(hours=8), "北京时间")
 
 
 def format_beijing(epoch, *, seconds=False):
-    return dt.datetime.fromtimestamp(epoch, BEIJING).strftime('%Y-%m-%d %H:%M:%S' if seconds else '%Y-%m-%d %H:%M')
+    return dt.datetime.fromtimestamp(epoch, BEIJING).strftime(
+        "%Y-%m-%d %H:%M:%S" if seconds else "%Y-%m-%d %H:%M"
+    )
+
 
 def parse_time(value, now=None):
     if now is None:
@@ -25,225 +36,607 @@ def parse_time(value, now=None):
         now = now.astimezone(BEIJING)
     value = value.strip()
     rollover = False
-    if re.fullmatch(r'(?:[01]?\d|2[0-3]):[0-5]\d', value):
-        hour, minute = map(int, value.split(':'))
+    if re.fullmatch(r"(?:[01]?\d|2[0-3]):[0-5]\d", value):
+        hour, minute = map(int, value.split(":"))
         target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if target <= now:
             target += dt.timedelta(days=1)
             rollover = True
-    elif re.fullmatch(r'\d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d', value):
-        target = dt.datetime.strptime(value, '%Y-%m-%d %H:%M').replace(tzinfo=BEIJING)
+    elif re.fullmatch(r"\d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d", value):
+        target = dt.datetime.strptime(value, "%Y-%m-%d %H:%M").replace(tzinfo=BEIJING)
         if target <= now:
-            raise ValueError('完整日期时间已经过去，请输入未来时间。')
+            raise ValueError("完整日期时间已经过去，请输入未来时间。")
     else:
-        raise ValueError('格式错误，请输入 HH:MM 或 YYYY-MM-DD HH:MM。')
+        raise ValueError("格式错误，请输入 HH:MM 或 YYYY-MM-DD HH:MM。")
     return target.timestamp(), rollover
 
+
 def log(event, **fields):
-    record = {'时间': dt.datetime.now(BEIJING).strftime('%Y-%m-%d %H:%M:%S'), '事件': event, **fields}
+    record = {
+        "run": os.environ.get("CODEX_CONTINUE_RUN"),
+        "时间": dt.datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M:%S"),
+        "事件": event,
+        **fields,
+    }
     line = json.dumps(record, ensure_ascii=False)
     print(f"\n[{record['时间']}] {event}", flush=True)
     for key, value in fields.items():
         if isinstance(value, (tuple, list)):
-            value = '、'.join(str(item) for item in value)
-        print(f'  {key}：{value}', flush=True)
-    directory = BASE / 'logs'
+            value = "、".join(str(item) for item in value)
+        print(f"  {key}：{value}", flush=True)
+    directory = BASE / "logs"
     directory.mkdir(exist_ok=True, mode=0o700)
-    with (directory / '预约.jsonl').open('a') as handle:
-        handle.write(line + '\n')
+    with (directory / "预约.jsonl").open("a") as handle:
+        handle.write(line + "\n")
+
 
 def native_command(*arguments):
-    executable = str(BASE/'bin/codex-continue')
-    architecture = os.environ.get('CODEX_CONTINUE_NATIVE_ARCH')
-    prefix = ['/usr/bin/arch', f'-{architecture}'] if architecture in ('arm64', 'x86_64') else []
+    executable = str(BASE / "bin/codex-continue")
+    architecture = os.environ.get("CODEX_CONTINUE_NATIVE_ARCH")
+    prefix = ["/usr/bin/arch", f"-{architecture}"] if architecture in ("arm64", "x86_64") else []
     return [*prefix, executable, *arguments]
 
 
 def recovery_hint(reason):
-    if '权限' in reason and ('辅助功能' in reason or '授权' in reason):
-        terminal = os.environ.get('TERM_PROGRAM', '实际运行命令的终端')
-        return f'在系统设置 → 隐私与安全性 → 辅助功能中开启 {terminal} 或系统列出的 codex-continue，然后回到同一个终端重新运行。'
-    if '锁屏' in reason or '控制台' in reason:
-        return '解锁这台 Mac，登录本机桌面后再运行；SSH、锁屏或退出登录时无法操作桌面。'
-    if '实例' in reason:
-        return '等待正在操作界面的实例结束，再重新运行；不要同时启动多个执行任务。'
-    if '不可写' in reason:
-        return f'检查项目和 logs 目录的所有者及写入权限：{BASE}。'
-    if '前台' in reason or '焦点' in reason:
-        return '保持 Codex 在前台；检查及执行期间不要切换应用。程序不会自动抢回焦点。'
-    if '进程' in reason:
-        return '先打开包含 Codex 模式的桌面应用（某些版本名为 ChatGPT）并登录，保留一个目标应用实例，再重新运行。'
-    if '窗口' in reason or '前台' in reason or '焦点' in reason:
-        return '打开 Codex 主窗口，关闭弹出菜单，保持应用在前台，检查期间不要切换窗口。'
-    if '草稿' in reason:
-        return '在这个会话的输入框只写「继续」，不要发送；聊天历史中的继续或输入框占位文字不算草稿。其它内容请自行保留，不会自动覆盖。'
-    if '运行中' in reason or '正在执行' in reason or '排队' in reason or '禁用' in reason or '按钮不可用' in reason:
-        return '等当前任务结束或解除排队，查看应用的额度与登录提示，确认发送按钮恢复可用后再检查。'
-    if '基线' in reason or '历史' in reason:
-        return '等待会话历史加载完成后重试；仍失败时提供脱敏检查日志，不要反复执行发送。'
-    if '置顶' in reason or '侧边栏' in reason or '会话' in reason or '身份' in reason:
-        return '展开侧边栏和置顶分组；将目标保存并置顶，使用唯一标题，在输入框写好「继续」后重新运行。'
-    if '发送按钮' in reason or 'composer' in reason or '输入框' in reason:
-        return '等待界面加载完成，关闭遮挡面板，确认消息输入框和发送按钮可见；检查是否需要登录或处理额度提示。'
-    return '按上面的原因处理后重新运行。若仍失败，请附上脱敏日志与 macOS、芯片和应用版本。'
+    if "权限" in reason and ("辅助功能" in reason or "授权" in reason):
+        terminal = os.environ.get("TERM_PROGRAM", "实际运行命令的终端")
+        return f"在系统设置 → 隐私与安全性 → 辅助功能中开启 {terminal} 或系统列出的 codex-continue，然后回到同一个终端重新运行。"
+    if "锁屏" in reason or "控制台" in reason:
+        return "解锁这台 Mac，登录本机桌面后再运行；SSH、锁屏或退出登录时无法操作桌面。"
+    if "实例" in reason:
+        return "等待正在操作界面的实例结束，再重新运行；不要同时启动多个执行任务。"
+    if "不可写" in reason:
+        return f"检查项目和 logs 目录的所有者及写入权限：{BASE}。"
+    if "前台" in reason or "焦点" in reason:
+        return "保持 Codex 在前台；检查及执行期间不要切换应用。程序不会自动抢回焦点。"
+    if "进程" in reason:
+        return "先打开包含 Codex 模式的桌面应用（某些版本名为 ChatGPT）并登录，保留一个目标应用实例，再重新运行。"
+    if "窗口" in reason:
+        return "打开 Codex 主窗口，关闭弹出菜单，保持应用在前台，检查期间不要切换窗口。"
+    if "草稿" in reason:
+        return "在这个会话的输入框只写「继续」，不要发送；聊天历史中的继续或输入框占位文字不算草稿。其它内容请自行保留，不会自动覆盖。"
+    if (
+        "运行中" in reason
+        or "正在执行" in reason
+        or "排队" in reason
+        or "禁用" in reason
+        or "按钮不可用" in reason
+    ):
+        return "等当前任务结束或解除排队，查看应用的额度与登录提示，确认发送按钮恢复可用后再检查。"
+    if "基线" in reason or "历史" in reason:
+        return "等待会话历史加载完成后重试；仍失败时提供脱敏检查日志，不要反复执行发送。"
+    if "置顶" in reason or "侧边栏" in reason or "会话" in reason or "身份" in reason:
+        return "展开侧边栏和置顶分组；将目标保存并置顶，使用唯一标题，在输入框写好「继续」后重新运行。"
+    if "发送按钮" in reason or "composer" in reason or "输入框" in reason:
+        return "等待界面加载完成，关闭遮挡面板，确认消息输入框和发送按钮可见；检查是否需要登录或处理额度提示。"
+    return "按上面的原因处理后重新运行。若仍失败，请附上脱敏日志与 macOS、芯片和应用版本。"
 
 
-def preflight(inspect=False):
-    print('\n开始检查桌面应用与会话；不会发送消息。普通预约会切换置顶会话进行检查。', flush=True)
-    try:
-        result = subprocess.run(native_command('--preflight-inspect' if inspect else '--preflight'),
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                check=False, timeout=180)
-    except subprocess.TimeoutExpired as error:
-        captured = error.stdout or ''
-        if isinstance(captured, bytes):
-            captured = captured.decode('utf-8', errors='replace')
-        failure = json.dumps({'事件': '失败', '原因': '启动检查超时（180 秒）。请等待应用响应，减少不需要的置顶目标后重试'}, ensure_ascii=False)
-        result = subprocess.CompletedProcess(error.cmd, 2, stdout=captured+'\n'+failure)
-    targets = []
-    records = []
-    for line in result.stdout.splitlines():
+def events(arguments, timeout, sink, *, preflight_log=False):
+    """流式读取事件，超时或中断时回收子进程，绝不重启发送程序。"""
+    with ExitStack() as stack:
+        if preflight_log:
+            (BASE / "logs").mkdir(exist_ok=True, mode=0o700)
+            output = stack.enter_context((BASE / "logs/preflight.log").open("w", encoding="utf-8"))
+        proc = stack.enter_context(
+            subprocess.Popen(
+                native_command(*arguments),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+            )
+        )
+        expired = threading.Event()
+
+        def stop():
+            expired.set()
+            proc.kill()
+
+        timer = threading.Timer(timeout, stop)
+        timer.start()
         try:
-            record = json.loads(line)
-            if not isinstance(record, dict) or '事件' not in record:
-                raise ValueError()
-        except (ValueError, TypeError):
-            print(line, flush=True)
-            continue
-        records.append(record)
-        event = record['事件']
-        if event == '辅助功能权限检查':
-            state = '通过' if record.get('已授权') else '未通过'
-            print(f"[{state}] 辅助功能权限：启动终端 {record.get('启动终端', '未知')}", flush=True)
-        elif event == '检查通过':
-            print(f"[通过] {record.get('项目')}：{record.get('详情')}", flush=True)
-        elif event == '运行环境':
-            print(f"[信息] 应用运行环境：{record.get('架构')}，可读窗口 {record.get('窗口数')} 个", flush=True)
-        elif event == '目标识别通过，未发送':
-            title = record.get('会话')
-            if isinstance(title, str) and title and title not in targets:
-                targets.append(title)
-            print(f"[可预约] {title}\n  目标身份、继续草稿、发送区域、运行状态及消息历史校验通过。", flush=True)
-            if record.get('发送按钮可用') is False:
-                print('  发送按钮暂不可用，仍允许预约；到时会重新检查，恢复可用后才发送。', flush=True)
-        elif event in ('跳过', '失败'):
-            reason = str(record.get('原因', '未知原因'))
-            if event == '跳过' and reason == 'composer 草稿不是恰好为继续':
-                continue
-            label = '不参与本次预约' if event == '跳过' else '未通过'
-            print(f"[{label}] {record.get('会话', '启动检查')}\n  原因：{reason}\n  处理：{recovery_hint(reason)}", flush=True)
-        elif event == '返回启动应用' and record.get('成功') is False:
-            print('[提示] 无法自动返回启动终端，请手动切回终端查看检查结果。', flush=True)
-        elif inspect and event == '当前活动会话':
-            print(f"[通过] 当前只读目标：{record.get('标题')}", flush=True)
-    # 启动检查日志保存在本地；不要求用户从原始 JSON 中自行定位错误。
-    directory = BASE/'logs'
-    directory.mkdir(exist_ok=True, mode=0o700)
-    (directory/'preflight.log').write_text(result.stdout)
-    passed = (result.returncode == 0 and bool(records)
-              and (bool(targets) if not inspect else any(row.get('项目') == '只读诊断目标' for row in records)))
-    if not passed:
-        code = result.returncode if result.returncode != 0 else 2
-        reason = '启动检查未通过；请按上方提示处理后重新运行，不会等待或发送消息'
-        if not inspect and code == 3 and not targets:
-            skipped = [row for row in records if row.get('事件') == '跳过']
-            missing_drafts = sum(row.get('原因') == 'composer 草稿不是恰好为继续' for row in skipped)
-            if skipped and missing_drafts == len(skipped):
-                reason = f'已检查 {missing_drafts} 个会话，均未检测到恰好为「继续」的未发送草稿；未建立预约'
-                print(f'[提示] 没有可预约目标。{reason}。', flush=True)
-                print('请在目标置顶会话底部的输入框中填写「继续」，保留在输入框里，不要点击发送，然后重新运行。聊天历史中的「继续」不算草稿。', flush=True)
-            else:
-                print('[提示] 没有可预约目标，请先处理上方异常。需要参与预约的会话还须预填「继续」，不要发送。', flush=True)
-        log('预约未建立', 原因=reason,
-            返回码=code, 检查日志=str(directory/'preflight.log'))
-        return code, []
+            for line in proc.stdout:
+                if preflight_log:
+                    output.write(line)
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    print(line.rstrip(), flush=True)
+                    continue
+                if isinstance(row, dict) and row.get("version") == 1:
+                    sink(row)
+            code = proc.wait()
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        if expired.is_set():
+            raise subprocess.TimeoutExpired(arguments, timeout)
+        return code
+
+
+def preflight(inspect=False, filters=()):
+    print("开始检查桌面应用与会话，不发送消息。", flush=True)
+    records, candidates, skipped = [], [], []
+    current = "--current-only" in filters
+    requested = set(filters[2:] if current else filters[1::2])
+
+    def consume(row):
+        records.append(row)
+        kind = row["event"]
+        if kind == "progress":
+            print(f"检查进度 {row['序号']}/{row['数量']}", end="\r", flush=True)
+        elif kind == "target_ready":
+            target = row["目标"]
+            title = target["title"]
+            if (
+                not isinstance(title, str)
+                or (requested and title not in requested)
+                or not title.isprintable()
+                or not title.strip()
+                or not re.fullmatch("[0-9a-f]{64}", target["fingerprint"])
+                or target["pinned"] is not (not current)
+                or title != row["会话"]
+                or any(t["title"] == title for t in candidates)
+            ):
+                raise ValueError("预检目标凭据不完整或重复")
+            if set(target) - {"title", "pinned", "fingerprint", "id"}:
+                raise ValueError("拒绝在预约中存储未知字段")
+            candidates.append(target)
+            state = (
+                "可以发送" if row["发送按钮可用"] else "发送按钮暂不可用，仍允许预约，恢复可用后才发送"
+            )
+            print(f"  [✓] {len(candidates)}. {title}  {state}", flush=True)
+        elif kind in ("skipped", "fatal"):
+            if kind == "skipped":
+                skipped.append(row)
+                if row.get("reason") == "draft":
+                    return
+            reason = row["原因"]
+            print(f"\n{row.get('会话', '启动检查')}  {reason}\n{recovery_hint(reason)}", flush=True)
+        elif row.get("事件") == "返回启动应用" and not row.get("成功"):
+            print("请手动切回终端查看检查结果。")
+        elif kind == "inspect_ready":
+            print("只读诊断检查通过，不要求草稿或发送条件。")
+
+    try:
+        code = events(
+            ["--preflight-inspect" if inspect else "--preflight", *filters],
+            180,
+            consume,
+            preflight_log=True,
+        )
+    except subprocess.TimeoutExpired:
+        log("预约未建立", 原因="启动检查超时（180 秒）")
+        return 2, [], []
     if inspect:
-        print('\n[通过] 只读预约所需检查已通过；不要求草稿或发送条件。', flush=True)
+        valid = any(r["event"] == "inspect_ready" for r in records)
     else:
-        print(f'\n[通过] 必需检查完成，可预约目标 {len(targets)} 个。只处理本次通过检查的目标，其它会话不参与。', flush=True)
-        print('到时仍会重新检查权限、目标和发送条件；现在通过不能保证届时额度、网络或界面状态不变。', flush=True)
-    return 0, targets
+        summaries = [r for r in records if r["event"] == "summary"]
+        valid = (
+            bool(candidates)
+            and len(summaries) == 1
+            and summaries[0]["预检通过数"] == len(candidates)
+            and summaries[0]["总数"] == len(candidates) + len(skipped)
+            and summaries[0]["已尝试数"] == 0
+        )
+    if code or not valid or any(r["event"] == "fatal" for r in records):
+        if code == 3 and skipped and all(r.get("reason") == "draft" for r in skipped):
+            print(
+                f"已检查 {len(skipped)} 个会话，均未检测到恰好为「继续」的未发送草稿。聊天历史中的「继续」不算草稿。"
+            )
+        elif code == 3:
+            print("请先处理上方异常，或检查置顶列表是否为空。")
+        log("预约未建立", 原因="没有可预约目标" if code == 3 else "启动检查未通过", 返回码=code or 2)
+        return code or 2, [], skipped
+    print(f"\n检查完成，可预约目标 {len(candidates)} 个，跳过 {len(skipped)} 个。")
+    return 0, candidates, skipped
 
 
-def wait_for_desktop(epoch):
-    """仅重试无界面操作的桌面探测，绝不重试发送。"""
-    warned = False
-    deadline = time.monotonic() + max(0, min(120, epoch + 120 - time.time()))
-    while time.time() <= epoch + 120 and time.monotonic() <= deadline:
-        result = subprocess.run(native_command('--check-desktop'), check=False,
-                                capture_output=True, text=True, timeout=10)
-        if result.returncode == 0:
-            # 探测自身耗时也计入迟到上限。
-            if time.time() > epoch + 120 or time.monotonic() > deadline:
+def choose(args):
+    while True:
+        code, items, skipped = preflight(args.mode == "schedule_inspect", cli.targets(args))
+        if code or args.mode in ("preflight", "schedule_inspect") or args.yes:
+            return code, items
+        while True:
+            value = input(
+                "回车全选，1,3 选中，-2,4 排除，a 查看跳过原因，r 重扫，q 退出\n请选择  "
+            ).strip()
+            if value == "q":
+                return 130, []
+            if value == "r":
                 break
-            if warned:
-                log('桌面已恢复', 说明='将重新检查原预约目标与发送条件')
-            return True
-        if result.returncode != 5:
-            log('预约已取消', 原因='桌面探测异常；未执行发送', 详情=result.stdout.strip())
-            return False
-        if not warned:
-            log('等待桌面解锁', 原因=result.stdout.strip(),
-                截止时间=format_beijing(epoch + 120, seconds=True),
-                处理='请在本机解锁并登录；超时取消，本程序不会自动解锁')
-            warned = True
-        remaining = min(epoch + 120 - time.time(), deadline - time.monotonic())
-        if remaining <= 0:
-            break
-        time.sleep(min(5, remaining))
-    log('预约已取消', 原因='预约时间两分钟内桌面未恢复，未执行发送；解锁后请重新预约')
-    return False
+            if value == "a":
+                for row in skipped:
+                    print(row["会话"], row["原因"])
+                continue
+            try:
+                return 0, cli.select(items, value)
+            except ValueError as error:
+                print(error)
+
+
+def read_time(value=""):
+    print(f"当前北京时间 {dt.datetime.now(BEIJING):%Y-%m-%d %H:%M}")
+    value = value or input("请输入执行时间（北京时间，HH:MM 或 YYYY-MM-DD HH:MM）  ")
+    epoch, rollover = parse_time(value)
+    if rollover:
+        print(f"今天的时刻已过，预约明天 {format_beijing(epoch)}。")
+    return epoch
+
+
+def status(job):
+    if not job:
+        print("当前没有有效预约。")
+        return
+    print(
+        f"{job['phase']}  {job['id']}\n北京时间 {format_beijing(job['epoch'], seconds=True)}"
+        f"  截止 {format_beijing(job['deadline'], seconds=True)}"
+        f"  距开始 {max(0, int(job['epoch'] - time.time()))} 秒"
+    )
+    for target in job["targets"]:
+        print("  ·", target["title"])
+    if job["mode"] == "inspect":
+        print("  只读诊断")
+    print(job.get("progress", ""))
+
+
+def management(args):
+    if args.mode == "history":
+        for path in sorted(db.HISTORY.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True)[
+            :10
+        ]:
+            report = db.load(path)
+            print(format_beijing(report["epoch"]), report["phase"], path)
+            for title, outcome in report.get("results", {}).items():
+                print("  ", title, outcome)
+        return 0
+    with db.transaction():
+        job = db.active()
+    if args.mode in ("status", "follow"):
+        status(job)
+        if job and args.mode == "follow":
+            last = job.get("progress")
+            while True:
+                time.sleep(0.5)
+                with db.transaction():
+                    live = db.active()
+                if not live or live["id"] != job["id"]:
+                    path = db.HISTORY / (job["id"] + ".json")
+                    print(db.load(path)["phase"] if path.exists() else "预约已结束")
+                    return 0
+                if live.get("progress") != last:
+                    last = live.get("progress")
+                    print(last, flush=True)
+        return 0
+    if not job:
+        raise ValueError("没有有效预约")
+    if args.mode == "cancel":
+        db.modify(job["id"])
+        print("已请求取消，未执行的发送将停止。")
+    else:
+        status(db.modify(job["id"], read_time(args.reschedule)))
+    return 0
+
+
+def probe(option):
+    try:
+        return subprocess.run(
+            native_command(option), check=False, text=True, capture_output=True, timeout=10
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"桌面探测超时，已停止执行（{option}）") from None
+
+
+def update(token, **changes):
+    with db.transaction():
+        job = db.load(db.ACTIVE)
+        if job["id"] != token or job["phase"] == "取消中" or job["boot"] != db.boot():
+            raise ValueError("预约已取消")
+        job.update(changes)
+        db.save(db.ACTIVE, job)
+        return job
+
+
+def wait_for_start(job, power):
+    power.set("-i", True)
+    last = None
+    limit = None
+    while True:
+        live = db.load(db.ACTIVE)
+        if live["id"] != job["id"] or live["phase"] != "等待中":
+            raise ValueError("预约已取消")
+        epoch = live["epoch"]
+        now = time.time()
+        if now >= live["deadline"] or (limit is not None and time.monotonic() >= limit):
+            raise ValueError("预约有效期已过，取消剩余任务")
+        power.set("-d", now >= epoch - live["config"]["schedule"]["wakeBeforeSeconds"])
+        if now < epoch:
+            message = "等待预约时间 " + format_beijing(epoch)
+        else:
+            if limit is None:
+                limit = time.monotonic() + live["deadline"] - now
+            desktop = probe("--check-desktop")
+            if desktop.returncode == 5 and live["mode"] != "now":
+                message = "等待桌面解锁"
+            elif desktop.returncode:
+                raise ValueError("桌面不可用或探测异常")
+            else:
+                available = True
+                if live["mode"] == "schedule":
+                    idle = probe("--idle")
+                    if idle.returncode:
+                        raise ValueError("无法确定用户空闲时间")
+                    available = float(idle.stdout) >= live["idle"]
+                if available:
+                    with db.transaction():
+                        latest = db.load(db.ACTIVE)
+                        if latest["id"] != job["id"] or latest["phase"] != "等待中":
+                            raise ValueError("预约已取消")
+                        if latest["epoch"] != epoch:
+                            limit = None
+                            continue
+                        if not epoch <= time.time() < latest["deadline"] or time.monotonic() >= limit:
+                            raise ValueError("预约时间窗口已失效")
+                        latest.update(phase="执行中", progress="已开始执行")
+                        db.save(db.ACTIVE, latest)
+                        return latest
+                message = "等待用户空闲"
+        if last != message:
+            print(message, flush=True)
+            update(job["id"], progress=message)
+            last = message
+        if not live["config"]["runtime"]["background"] and now < epoch and sys.stdout.isatty():
+            print(f"剩余 {int(epoch - now)} 秒  ", end="\r", flush=True)
+        time.sleep(min(1, max(0, live["deadline"] - time.time())))
+
+
+def execute(job, results):
+    if job["mode"] == "inspect":
+        result = subprocess.run(native_command("--inspect"), timeout=60, check=False)
+        return result.returncode, "只读诊断完成" if result.returncode == 0 else "只读诊断失败"
+    counts = {}
+    errors = []
+
+    def consume(row):
+        event = row["event"]
+        title = row.get("会话")
+        if event == "summary":
+            counts.update(row)
+        elif event == "fatal":
+            errors.append(row["原因"])
+        elif title in results:
+            if event in ("attempt", "uncertain"):
+                results[title] = "结果不确定，请人工核对，勿重发"
+            elif event == "confirmed":
+                results[title] = "已确认新增界面历史"
+            elif event == "skipped":
+                results[title] = "跳过，" + row["原因"]
+            elif event == "waiting":
+                results[title] = "发送按钮禁用，未发送"
+            else:
+                return
+            message = f"{title}  正在提交" if event == "attempt" else f"{title}  {results[title]}"
+            print(message, flush=True)
+            # 一旦进入尝试阶段，即使进程中断也保留不确定标记。
+            update(job["id"], progress=message, results=results)
+
+    duration = job["deadline"] - time.time()
+    if duration <= 0:
+        raise ValueError("已到截止时间")
+    code = events(["--execute", job["id"]], duration + 10, consume)
+    if not counts:
+        if not errors:
+            for title, result in results.items():
+                if result == "未发送":
+                    results[title] = "结果不确定，执行进程异常退出，请勿重发"
+        return 2, (errors or ["执行进程异常退出，请核对界面历史"])[-1]
+    confirmed, uncertain, skipped = (counts[k] for k in ("已确认提交数", "不确定数", "跳过数"))
+    label = {0: "全部成功", 2: "整轮停止", 3: "全部跳过", 4: "需要人工核对，勿重发", 6: "部分成功"}.get(
+        code, "执行异常"
+    )
+    message = f"{label}，确认 {confirmed} 个，跳过 {skipped} 个，不确定 {uncertain} 个"
+    if errors:
+        message += "。" + errors[-1]
+    return code, message
+
+
+def worker(token):
+    with db.transaction():
+        job = db.active()
+        if not job or job["id"] != token or job["pid"] or job["phase"] != "启动中":
+            raise ValueError("预约无效、已取消或已被领取")
+        lease = db.acquire()
+        job["pid"] = os.getpid()
+        db.save(db.ACTIVE, job)
+    os.environ["CODEX_CONTINUE_RUN"] = token
+    results = {item["title"]: "未发送" for item in job["targets"]}
+    code, message = 2, "执行异常"
+    power = Power()
+    try:
+        if probe("--check-permissions").returncode:
+            raise ValueError("执行进程缺少辅助功能权限，请检查系统设置中的辅助功能授权")
+        if job["mode"] != "now":
+            log("已预约一次执行", 预约时间=format_beijing(job["epoch"]), 目标数量=len(job["targets"]))
+        job = update(token, phase="等待中")
+        job = wait_for_start(job, power)
+        log("实际开始执行", 预约时间=format_beijing(job["epoch"]))
+        code, message = execute(job, results)
+    except KeyboardInterrupt:
+        code, message = 130, "用户取消执行"
+    except (ValueError, OSError, TypeError, KeyError, subprocess.SubprocessError) as error:
+        code, message = 2, str(error)
+    finally:
+        power.close()
+        with db.transaction():
+            live = db.load(db.ACTIVE)
+            if live["id"] == token:
+                if live["phase"] == "取消中":
+                    code, message = 130, "用户取消执行"
+                if any(value.startswith("结果不确定") for value in results.values()) and code != 4:
+                    code, message = 4, message + "。存在不确定的尝试，请人工核对，勿重发"
+                live.update(phase=message, code=code, results=results, ended=time.time())
+                db.save(db.HISTORY / (token + ".json"), live)
+                db.ACTIVE.unlink()
+            lease.close()
+        notification(job, code, results)
+        log("一次预约结束" if job["mode"] != "now" else "立即执行结束", 返回码=code, 结果=message)
+    return code
+
+
+def launch(job):
+    token = job["id"]
+    try:
+        output = bootstrap(token, ["--worker", token])
+        start = time.monotonic()
+        while time.monotonic() - start < 15:
+            with db.transaction():
+                current = db.active()
+                if not current or current["id"] != token:
+                    report = db.HISTORY / (token + ".json")
+                    if report.exists():
+                        done = db.load(report)
+                        print(done["phase"])
+                        return done.get("code", 2)
+                    raise ValueError("后台进程异常退出")
+                if current["phase"] in ("等待中", "执行中"):
+                    status(current)
+                    print("可关闭终端。用 --status 查看进度，--cancel 取消。")
+                    return 0
+            time.sleep(0.2)
+        raise ValueError(f"后台启动超时，请检查辅助功能权限和 {output}")
+    except BaseException:
+        with db.transaction():
+            if db.ACTIVE.exists():
+                current = db.load(db.ACTIVE)
+                if current["id"] == token:
+                    if current["pid"]:
+                        current["phase"] = "取消中"
+                        db.save(db.ACTIVE, current)
+                    else:
+                        db.ACTIVE.unlink()
+        raise
+
+
+def create(args, config, items):
+    mode = {"run_now": "now", "schedule_inspect": "inspect"}.get(args.mode, "schedule")
+    if mode != "inspect" and not items:
+        raise ValueError("未选中目标")
+    if mode == "now":
+        if not args.yes:
+            print("即将发送的目标  " + "、".join(item["title"] for item in items))
+            if input("确认立即执行？[y/N]  ").strip().lower() not in ("y", "yes"):
+                return 130
+        epoch = time.time()
+    else:
+        epoch = read_time()
+    settings = config["schedule"]
+    token = os.environ.get("CODEX_CONTINUE_RUN") or str(uuid.uuid4())
+    job = {
+        "id": token,
+        "boot": db.boot(),
+        "mode": mode,
+        "pid": 0,
+        "phase": "启动中",
+        "targets": items,
+        "config": config,
+        "epoch": epoch,
+        "created": time.time(),
+        "deadline": epoch + settings["validitySeconds"],
+        "idle": settings["idleThresholdSeconds"],
+        "interval": settings["pollIntervalSeconds"],
+    }
+    with db.transaction():
+        if db.active():
+            raise ValueError("已有预约或正在执行，禁止重复创建")
+        db.save(db.ACTIVE, job)
+    if mode != "now" and config["runtime"]["background"]:
+        return launch(job)
+    if mode != "now":
+        print("前台预约已建立，关闭终端或 Ctrl+C 将取消。")
+        status(job)
+    return worker(token)
 
 
 def main():
-    if sys.argv[1:] not in ([], ['--inspect'], ['--preflight']):
-        raise ValueError('预约器参数错误。')
-    inspect = sys.argv[1:] == ['--inspect']
-    print('一次性 Codex 自动继续' + ('（预约只读诊断）' if inspect else ''), flush=True)
-    code, targets = preflight(inspect)
-    if code != 0:
-        return code
-    if sys.argv[1:] == ['--preflight']:
-        print('检查结束：未建立预约、未发送消息。', flush=True)
+    args = cli.parse(sys.argv[1:])
+    if args.mode == "help":
+        print(cli.HELP)
         return 0
-    print(f"当前北京时间：{dt.datetime.now(BEIJING):%Y-%m-%d %H:%M}（24 小时制）", flush=True)
-    value = input('请输入执行时间（北京时间，24 小时制，例如 0:40、12:40）：')
-    epoch, rollover = parse_time(value)
-    target = format_beijing(epoch) + '（北京时间）'
-    if rollover:
-        print(f'北京时间今天的 {value.strip()} 已经过了，预约明天：{target}。')
-    log('已预约一次执行', 输入时间=value.strip(), 预约时间=target, 目标=targets if not inspect else ['当前只读窗口'])
-    print('请保持本终端进程运行；关闭终端或 Ctrl+C 会取消预约。')
-    print('预约期间防止系统及显示器空闲睡眠；请保持开盖。手动锁屏、屏保锁定、切换用户或退出登录仍会阻止发送。到点后最多等待两分钟解锁，超时取消。', flush=True)
-    while time.time() < epoch:
-        time.sleep(min(5, max(0, epoch-time.time())))
-    if time.time()-epoch > 120:
-        log('预约已取消', 原因='超过预约时间两分钟，可能经历睡眠')
+    if args.mode in ("check_background_permissions", "request_background_permissions"):
+        return background_permission(args.mode == "request_background_permissions")
+    if args.mode == "worker":
+        if os.getppid() != 1:
+            raise ValueError("工作进程只允许由 launchd 启动")
+        try:
+            return worker(args.worker)
+        finally:
+            if re.fullmatch("[0-9a-f-]{36}", args.worker):
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                subprocess.run(
+                    [
+                        "/bin/launchctl",
+                        "bootout",
+                        f"gui/{os.getuid()}/local.codex-continue.{args.worker}",
+                    ],
+                    check=False,
+                    timeout=5,
+                )
+    if args.mode in ("status", "cancel", "follow", "reschedule", "history"):
+        return management(args)
+    if args.mode in (
+        "check_permissions",
+        "request_permissions",
+        "check_desktop",
+        "self_test",
+        "inspect",
+        "test",
+    ):
+        return subprocess.run(
+            native_command("--" + args.mode.replace("_", "-"), *cli.targets(args)), check=False
+        ).returncode
+    config = db.configuration(args)
+    if args.mode.startswith("config"):
+        print("用户配置文件", db.CONFIG)
+        for fields in config.values():
+            for key, value in fields.items():
+                if isinstance(value, bool):
+                    value = "开启" if value else "关闭"
+                print(f"  {db.LABELS[key]}  {value}")
+        return 0
+    if args.mode != "preflight":
+        db.ensure_free()
+    os.environ["CODEX_CONTINUE_RUN"] = str(uuid.uuid4())
+    print("Codex 自动继续  " + os.environ.get("CODEX_CONTINUE_MACHINE", ""))
+    if (
+        args.mode in ("schedule", "schedule_inspect")
+        and config["runtime"]["background"]
+        and background_permission()
+    ):
         return 2
-    if not wait_for_desktop(epoch):
-        return 2
-    log('实际开始执行', 预约时间=target)
-    arguments = ['--inspect'] if inspect else ['--run-now']
-    if not inspect:
-        for title in targets:
-            arguments.extend(['--pinned-title', title])
-    result = subprocess.run(native_command(*arguments), check=False)
-    status = {0: '只读诊断完成' if inspect else '已确认新增界面历史消息',
-              2: '执行失败', 3: '没有目标满足条件，未提交任何消息',
-              4: '结果不确定，请人工核对，勿重发'}.get(result.returncode, '执行异常')
-    log('一次预约结束', 返回码=result.returncode, 结果=status)
-    return result.returncode
+    code, items = choose(args)
+    if code or args.mode == "preflight":
+        if args.mode == "preflight":
+            print("检查结束，未建立预约、未发送消息。")
+        return code
+    return create(args, config, items)
 
-if __name__ == '__main__':
+
+def interrupt(*_):
+    raise KeyboardInterrupt()
+
+
+if __name__ == "__main__":
     os.umask(0o077)
+    signal.signal(signal.SIGHUP, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
     try:
         sys.exit(main())
-    except EOFError:
-        log('预约已取消', 原因='未输入执行时间，输入已结束；没有建立预约，也不会发送消息')
-        sys.exit(2)
-    except (ValueError, OSError) as error:
-        log('预约失败', 原因=str(error))
-        sys.exit(2)
-    except KeyboardInterrupt:
-        log('用户取消预约')
+    except (EOFError, KeyboardInterrupt):
+        print("已取消。")
         sys.exit(130)
+    except (ValueError, OSError, TypeError, KeyError, subprocess.SubprocessError) as error:
+        print(f"未能完成操作。{error}", file=sys.stderr)
+        sys.exit(2)
