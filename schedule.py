@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+import math
 import os
 import re
 import signal
@@ -160,6 +161,7 @@ def events(arguments, timeout, sink, *, preflight_log=False):
 def preflight(inspect=False, filters=()):
     print("开始检查桌面应用与会话，不发送消息。", flush=True)
     records, candidates, skipped = [], [], []
+    availability = {}
     current = "--current-only" in filters
     requested = set(filters[2:] if current else filters[1::2])
 
@@ -167,7 +169,10 @@ def preflight(inspect=False, filters=()):
         records.append(row)
         kind = row["event"]
         if kind == "progress":
-            print(f"检查进度 {row['序号']}/{row['数量']}", end="\r", flush=True)
+            print(
+                f"检查进度 {row['序号']}/{row['数量']}",
+                end="\r" if sys.stdout.isatty() else "\n", flush=True,
+            )
         elif kind == "target_ready":
             target = row["目标"]
             title = target["title"]
@@ -185,10 +190,7 @@ def preflight(inspect=False, filters=()):
             if set(target) - {"title", "pinned", "fingerprint", "id"}:
                 raise ValueError("拒绝在预约中存储未知字段")
             candidates.append(target)
-            state = (
-                "可以发送" if row["发送按钮可用"] else "发送按钮暂不可用，仍允许预约，恢复可用后才发送"
-            )
-            print(f"  [✓] {len(candidates)}. {title}  {state}", flush=True)
+            availability[title] = row["发送按钮可用"]
         elif kind in ("skipped", "fatal"):
             if kind == "skipped":
                 skipped.append(row)
@@ -212,7 +214,15 @@ def preflight(inspect=False, filters=()):
         log("预约未建立", 原因="启动检查超时（180 秒）")
         return 2, [], []
     if inspect:
-        valid = any(r["event"] == "inspect_ready" for r in records)
+        titles = [r.get("标题") for r in records if r.get("事件") == "当前活动会话"]
+        valid = (
+            len(titles) == 1
+            and isinstance(titles[0], str)
+            and titles[0].isprintable()
+            and bool(titles[0].strip())
+            and not titles[0].startswith("--")
+            and any(r["event"] == "inspect_ready" for r in records)
+        )
     else:
         summaries = [r for r in records if r["event"] == "summary"]
         valid = (
@@ -231,7 +241,16 @@ def preflight(inspect=False, filters=()):
             print("请先处理上方异常，或检查置顶列表是否为空。")
         log("预约未建立", 原因="没有可预约目标" if code == 3 else "启动检查未通过", 返回码=code or 2)
         return code or 2, [], skipped
+    if inspect:
+        print(f"只读预约会话  {titles[0]}  [不会发送消息]", flush=True)
+        return 0, [{"title": titles[0]}], []
     print(f"\n检查完成，可预约目标 {len(candidates)} 个，跳过 {len(skipped)} 个。")
+    for index, target in enumerate(candidates, 1):
+        title = target["title"]
+        state = (
+            "可以发送" if availability[title] else "发送按钮暂不可用，仍允许预约，恢复可用后才发送"
+        )
+        print(f"  {index}. {title}  [{state}]", flush=True)
     return 0, candidates, skipped
 
 
@@ -267,20 +286,84 @@ def read_time(value=""):
     return epoch
 
 
-def status(job):
+def countdown(job):
+    now = time.time()
+    if now < job["epoch"]:
+        return f"距开始 {math.ceil(job['epoch'] - now)} 秒"
+    return f"距截止 {max(0, math.ceil(job['deadline'] - now))} 秒"
+
+
+def status(job, *, show_progress=True):
     if not job:
         print("当前没有有效预约。")
         return
     print(
         f"{job['phase']}  {job['id']}\n北京时间 {format_beijing(job['epoch'], seconds=True)}"
         f"  截止 {format_beijing(job['deadline'], seconds=True)}"
-        f"  距开始 {max(0, int(job['epoch'] - time.time()))} 秒"
+        f"  {countdown(job)}"
     )
+    if job["mode"] in ("schedule", "inspect"):
+        print(f"到点后需连续空闲 {job['idle']} 秒。键鼠操作会重置空闲计时，截止后不补发。")
     for target in job["targets"]:
         print("  ·", target["title"])
     if job["mode"] == "inspect":
         print("  只读诊断")
-    print(job.get("progress", ""))
+    if show_progress and job.get("progress"):
+        print(job["progress"], flush=True)
+
+
+def show_report(report):
+    if report.get("started"):
+        print("实际开始时间", format_beijing(report["started"], seconds=True))
+    print("执行结果", report["phase"], flush=True)
+    for title, outcome in report.get("results", {}).items():
+        print(f"  · {title}  {outcome}", flush=True)
+    return report.get("code", 2)
+
+
+def follow(job):
+    """只读跟踪本次预约，绝不领取任务或跟随下一份预约。"""
+    token = job["id"]
+    path = db.HISTORY / (token + ".json")
+    tty = sys.stdout.isatty()
+    last = None
+    try:
+        print(
+            "正在跟踪预约。Ctrl+C 只退出查看。取消预约请另开终端运行 ./codex-continue.sh --cancel。",
+            flush=True,
+        )
+        while True:
+            with db.transaction():
+                live = db.active()
+            if not live or live["id"] != token:
+                if tty:
+                    print("\r\033[K", end="")
+                if not path.exists():
+                    print("预约已结束，未找到结果报告，请人工核对，勿重发。")
+                    return 2
+                return show_report(db.load(path))
+            if live["epoch"] != job["epoch"]:
+                print(
+                    "\n预约已改期", format_beijing(live["epoch"], seconds=True),
+                    "截止", format_beijing(live["deadline"], seconds=True),
+                )
+                job = live
+            progress = live.get("progress") or live["phase"]
+            if live["phase"] == "取消中":
+                progress = "取消中"
+            if progress != last:
+                if tty:
+                    print("\r\033[K", end="")
+                if not tty or not progress.startswith("等待用户空闲"):
+                    print(f"[{dt.datetime.now(BEIJING):%H:%M:%S}] {progress}", flush=True)
+                last = progress
+            if tty:
+                idle = progress + "  " if progress.startswith("等待用户空闲") else ""
+                print(f"\r\033[K{idle}{countdown(live)}", end="", flush=True)
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\n已退出查看，未取消预约。可用 ./codex-continue.sh --follow 重新查看。")
+        return 130
 
 
 def management(args):
@@ -296,20 +379,9 @@ def management(args):
     with db.transaction():
         job = db.active()
     if args.mode in ("status", "follow"):
-        status(job)
+        status(job, show_progress=args.mode == "status")
         if job and args.mode == "follow":
-            last = job.get("progress")
-            while True:
-                time.sleep(0.5)
-                with db.transaction():
-                    live = db.active()
-                if not live or live["id"] != job["id"]:
-                    path = db.HISTORY / (job["id"] + ".json")
-                    print(db.load(path)["phase"] if path.exists() else "预约已结束")
-                    return 0
-                if live.get("progress") != last:
-                    last = live.get("progress")
-                    print(last, flush=True)
+            return follow(job)
         return 0
     if not job:
         raise ValueError("没有有效预约")
@@ -351,7 +423,8 @@ def wait_for_start(job, power):
         epoch = live["epoch"]
         now = time.time()
         if now >= live["deadline"] or (limit is not None and time.monotonic() >= limit):
-            raise ValueError("预约有效期已过，取消剩余任务")
+            reason = f"（{last}）" if last else ""
+            raise ValueError(f"预约有效期已过{reason}，取消剩余任务，不补发")
         power.set("-d", now >= epoch - live["config"]["schedule"]["wakeBeforeSeconds"])
         if now < epoch:
             message = "等待预约时间 " + format_beijing(epoch)
@@ -365,11 +438,16 @@ def wait_for_start(job, power):
                 raise ValueError("桌面不可用或探测异常")
             else:
                 available = True
-                if live["mode"] == "schedule":
+                if live["mode"] in ("schedule", "inspect"):
                     idle = probe("--idle")
                     if idle.returncode:
                         raise ValueError("无法确定用户空闲时间")
-                    available = float(idle.stdout) >= live["idle"]
+                    seconds = float(idle.stdout)
+                    if not math.isfinite(seconds) or seconds < 0:
+                        raise ValueError("无法确定用户空闲时间")
+                    available = seconds >= live["idle"]
+                    remaining = max(0, live["idle"] - int(seconds))
+                    message = f"等待用户空闲，已空闲 {int(seconds)}/{live['idle']} 秒，还需 {remaining} 秒"
                 if available:
                     with db.transaction():
                         latest = db.load(db.ACTIVE)
@@ -380,23 +458,32 @@ def wait_for_start(job, power):
                             continue
                         if not epoch <= time.time() < latest["deadline"] or time.monotonic() >= limit:
                             raise ValueError("预约时间窗口已失效")
-                        latest.update(phase="执行中", progress="已开始执行")
+                        latest.update(phase="执行中", progress="已开始执行", started=time.time())
                         db.save(db.ACTIVE, latest)
                         return latest
-                message = "等待用户空闲"
         if last != message:
             print(message, flush=True)
             update(job["id"], progress=message)
             last = message
-        if not live["config"]["runtime"]["background"] and now < epoch and sys.stdout.isatty():
-            print(f"剩余 {int(epoch - now)} 秒  ", end="\r", flush=True)
+        if not live["config"]["runtime"]["background"] and sys.stdout.isatty():
+            print(f"{countdown(live)}  ", end="\r", flush=True)
         time.sleep(min(1, max(0, live["deadline"] - time.time())))
 
 
 def execute(job, results):
     if job["mode"] == "inspect":
-        result = subprocess.run(native_command("--inspect"), timeout=60, check=False)
-        return result.returncode, "只读诊断完成" if result.returncode == 0 else "只读诊断失败"
+        if len(job["targets"]) != 1:
+            raise ValueError("只读预约缺少唯一会话，不执行诊断")
+        title = job["targets"][0]["title"]
+        result = subprocess.run(
+            native_command("--inspect", "--current-only", "--expect-title", title),
+            timeout=60, check=False,
+        )
+        message = "只读诊断完成" if result.returncode == 0 else "只读诊断失败，请核对当前会话和权限"
+        results[title] = message + "，未发送消息"
+        return result.returncode, message
+    if job["mode"] not in ("now", "schedule"):
+        raise ValueError("未知任务类型，拒绝执行")
     counts = {}
     errors = []
 
@@ -497,14 +584,10 @@ def launch(job):
                 if not current or current["id"] != token:
                     report = db.HISTORY / (token + ".json")
                     if report.exists():
-                        done = db.load(report)
-                        print(done["phase"])
-                        return done.get("code", 2)
+                        return db.load(report)
                     raise ValueError("后台进程异常退出")
                 if current["phase"] in ("等待中", "执行中"):
-                    status(current)
-                    print("可关闭终端。用 --status 查看进度，--cancel 取消。")
-                    return 0
+                    return current
             time.sleep(0.2)
         raise ValueError(f"后台启动超时，请检查辅助功能权限和 {output}")
     except BaseException:
@@ -522,7 +605,7 @@ def launch(job):
 
 def create(args, config, items):
     mode = {"run_now": "now", "schedule_inspect": "inspect"}.get(args.mode, "schedule")
-    if mode != "inspect" and not items:
+    if not items:
         raise ValueError("未选中目标")
     if mode == "now":
         if not args.yes:
@@ -553,7 +636,15 @@ def create(args, config, items):
             raise ValueError("已有预约或正在执行，禁止重复创建")
         db.save(db.ACTIVE, job)
     if mode != "now" and config["runtime"]["background"]:
-        return launch(job)
+        # 交接完成后，终端中断或输出失败都不能触发启动失败清理。
+        current = launch(job)
+        if current["phase"] not in ("等待中", "执行中"):
+            return show_report(current)
+        status(current, show_progress=args.detach)
+        if args.detach:
+            print("后台预约已建立。可用 ./codex-continue.sh --follow 查看结果。")
+            return 0
+        return follow(current)
     if mode != "now":
         print("前台预约已建立，关闭终端或 Ctrl+C 将取消。")
         status(job)

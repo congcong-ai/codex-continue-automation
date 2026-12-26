@@ -95,7 +95,7 @@ class IntegrationTests(unittest.TestCase):
     def test_launchd_lifecycle(self):
         try:
             # 指定完整的未来日期，避免测试跨分钟时刚好触发。
-            self.call("--no-notify", stdin="1\n2099-01-01 12:00\n")
+            self.call("--detach", "--no-notify", stdin="1\n2099-01-01 12:00\n")
             self.assertIn("等待中", self.call("--status"))
             self.call("--run-now", code=2)
             self.assertIn("12:30", self.call("--reschedule", "2099-01-01 12:30"))
@@ -114,6 +114,47 @@ class IntegrationTests(unittest.TestCase):
                     time.sleep(0.1)
         self.assertFalse((self.home / "记录").exists())
         self.assertIn("取消", self.call("--history"))
+
+    @unittest.skipUnless(os.environ.get("CODEX_TEST_LAUNCHD") == "1", "仅在本机显式测试后台跟踪")
+    def test_default_terminal_follows_launchd_to_report(self):
+        active = self.home / "state/active.json"
+        with subprocess.Popen(
+            [sys.executable, "-B", str(self.root / "schedule.py"), "--no-notify"],
+            env=self.env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        ) as proc:
+            try:
+                proc.stdin.write("1,3\n2099-01-01 12:00\n")
+                proc.stdin.flush()
+                for _ in range(150):
+                    if active.exists() and json.loads(active.read_text())["phase"] == "等待中":
+                        break
+                    if proc.poll() is not None:
+                        self.fail(proc.stdout.read())
+                    time.sleep(0.1)
+                else:
+                    self.fail("后台任务未就绪")
+                # 仅在隔离目录中将模拟任务改到两秒后，不修改系统时钟。
+                self.assertIsNone(proc.poll())
+                subprocess.run(
+                    [sys.executable, "-B", "-c",
+                     "import time; from automation import storage as db; "
+                     "db.modify(db.load(db.ACTIVE)['id'], time.time()+2)"],
+                    cwd=self.root, env=self.env, check=True, timeout=5,
+                )
+                output, _ = proc.communicate(timeout=20)
+                self.assertEqual(proc.returncode, 0, output)
+                self.assertIn("正在跟踪预约", output)
+                self.assertIn("执行结果 全部成功", output)
+                self.assertIn("· 甲  已确认新增界面历史", output)
+                self.assertIn("· 丙  已确认新增界面历史", output)
+                self.assertNotIn("· 乙", output)
+                self.assertFalse(active.exists())
+            finally:
+                if active.exists():
+                    self.call("--cancel")
+                if proc.poll() is None:
+                    proc.kill()
 
 
 if __name__ == "__main__":

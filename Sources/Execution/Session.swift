@@ -131,10 +131,12 @@ final class Session {
     log(
       "置顶识别",
       ["原因": p.reason, "数量": p.rows.count, "含稳定标识": p.rows.filter { $0.stableID != nil }.count])
-    let full = try capture(true)
+    var full = try capture(true)
     if let title = try? identity(full) {
       if let expected = args.expected {
         guard title == expected else { throw Failure("当前会话不符合限定标题") }
+        _ = try matchingRow(full, title, pinned: false)
+        full = try settledComposerPage(title, initial: full, capture: { try self.capture(true) })
         _ = try matchingRow(full, title, pinned: false)
       }
       log("当前活动会话", ["标题": title, "用户继续消息数": userMessages(full)])
@@ -143,8 +145,7 @@ final class Session {
       throw Failure("无法确认当前会话")
     }
     for n in full.all where n.role == "AXTextArea" {
-      log("输入框", ["标签": n.title, "恰好继续": exact(n.value), "可用": n.enabled, "字符数": n.value.count,
-                   "仅空白": n.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty])
+      log("输入框", composerDiagnostics(n))
     }
     do {
       _ = try ready(full)

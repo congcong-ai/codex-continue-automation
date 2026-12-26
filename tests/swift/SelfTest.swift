@@ -331,6 +331,15 @@ func selfTest() throws {
   }
   let loading = loadingPage("和 Codex 一起工作\n")
   let loaded = loadingPage("继续")
+  let blank = loadingPage("\n")
+  let settled = try settledComposerPage("等待测试", initial: blank, capture: { loaded }, wait: { _ in })
+  try check(settled === loaded, "只读诊断等待单换行输入框恢复，使用最新页面")
+  try check(draftState("\n") == "仅换行" && draftState("继续\n") == "匹配", "区分空编辑器和带换行的继续")
+  let details = composerDiagnostics(Node("AXTextArea", "和 Codex 一起工作", "私人草稿"))
+  try check(
+    details["值状态"] as? String == "其他内容" && !String(describing: details).contains("私人草稿"),
+    "诊断仅记录草稿状态，不输出正文")
+  try check((try? ready(blank, allowDisabledSend: true)) == nil, "只有换行时严禁放行发送")
   var reads = 0
   let restored = try waitForReadyTarget(
     "等待测试", initial: loading,

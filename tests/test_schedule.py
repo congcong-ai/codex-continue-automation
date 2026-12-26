@@ -183,21 +183,70 @@ class ExecutionTests(Isolated):
         config = m.db.configuration(args)
         with (
             patch.object(m, "read_time", return_value=1001),
-            patch.object(m, "launch", return_value=0) as launch,
+            patch.object(m, "launch", side_effect=lambda job: dict(job, phase="等待中")) as launch,
+            patch.object(m, "follow", return_value=0) as follow,
         ):
             self.assertEqual(m.create(args, config, [target()]), 0)
             launch.assert_called_once()
+            follow.assert_called_once()
         m.db.save(m.db.CONFIG, m.db.DEFAULTS)
         saved = m.db.load(m.db.ACTIVE)
         self.assertEqual(saved["interval"], 10)
         self.assertEqual(saved["targets"], [target()])
         self.assertEqual(saved["deadline"], 1301)
 
+    def test_follow_keeps_original_target_and_reports_real_exit_code(self):
+        job = self.job()
+        live = dict(job, epoch=1020, deadline=1320, progress="等待用户空闲，已空闲 12/60 秒")
+        report = dict(live, started=1100, phase="部分成功", code=6,
+                      results={"目标甲": "已确认新增界面历史", "目标乙": "跳过，身份改变"})
+        m.db.save(m.db.HISTORY / "测试预约.json", report)
+        with (
+            patch.object(m.db, "active", side_effect=[live, self.job(id="下一份预约")]),
+            patch.object(m.time, "sleep"),
+        ):
+            self.assertEqual(m.follow(job), 6)
+        output = self.output.getvalue()
+        for text in ["预约已改期", "12/60 秒", "实际开始时间", "部分成功", "目标甲", "目标乙", "身份改变"]:
+            self.assertIn(text, output)
+        self.assertNotIn("下一份预约", output)
+        self.assertNotIn("\033", output)
+
+    def test_interrupt_viewer_preserves_worker(self):
+        job = self.job()
+        with m.db.acquire(), patch.object(m.time, "sleep", side_effect=KeyboardInterrupt):
+            self.assertEqual(m.follow(job), 130)
+        self.assertEqual(m.db.load(m.db.ACTIVE), job)
+        self.assertIn("未取消预约", self.output.getvalue())
+
+    def test_countdown_shows_deadline_after_start(self):
+        job = self.job()
+        with patch.object(m.time, "time", side_effect=[990, 1010, 1301]):
+            self.assertEqual(m.countdown(job), "距开始 10 秒")
+            self.assertEqual(m.countdown(job), "距截止 290 秒")
+            self.assertEqual(m.countdown(job), "距截止 0 秒")
+
+    def test_detach_only_for_background_schedules(self):
+        self.assertTrue(m.cli.parse(["--detach"]).background)
+        for option in ("--run-now", "--status", "--foreground"):
+            with self.assertRaises(ValueError):
+                m.cli.parse([option, "--detach"])
+
     def test_readonly_schedule_does_not_submit(self):
+        results = {}
         with patch.object(m.subprocess, "run", return_value=Mock(returncode=0)) as run:
-            code, _ = m.execute(self.job(mode="inspect"), {})
+            code, _ = m.execute(self.job(mode="inspect", targets=[{"title": "目标甲"}]), results)
         self.assertEqual(code, 0)
-        self.assertEqual(run.call_args.args[0][-1], "--inspect")
+        self.assertEqual(run.call_args.args[0][-4:], ["--inspect", "--current-only", "--expect-title", "目标甲"])
+        self.assertEqual(results, {"目标甲": "只读诊断完成，未发送消息"})
+        run.assert_called_once()
+
+    def test_readonly_rejects_missing_or_multiple_targets(self):
+        with patch.object(m.subprocess, "run") as run:
+            for items in ([], [target(), target("目标乙")]):
+                with self.assertRaisesRegex(ValueError, "唯一会话"):
+                    m.execute(self.job(mode="inspect", targets=items), {})
+            run.assert_not_called()
 
     def test_late_schedule_never_executes(self):
         with patch.object(m.time, "time", return_value=1301), patch.object(m, "events") as run:
@@ -342,6 +391,7 @@ class PreflightTests(unittest.TestCase):
         )
         self.assertEqual(result, (0, ["目标甲"]))
         self.assertIn("可预约目标 1 个", output)
+        self.assertIn("1. 目标甲  [可以发送]", output.split("检查完成")[-1])
         self.assertNotIn("不参与本次预约", output)
         self.assertNotIn("目标乙", output)
         self.assertNotIn("composer 草稿不是恰好为继续", output)
@@ -398,9 +448,11 @@ class PreflightTests(unittest.TestCase):
 
     def test_readonly_checks_do_not_require_ready_draft(self):
         result, output, _ = self.check(
-            [{"事件": "检查通过", "项目": "只读诊断目标", "详情": "会话可靠"}], inspect=True
+            [{"事件": "当前活动会话", "标题": "只读测试"},
+             {"事件": "检查通过", "项目": "只读诊断目标", "详情": "会话可靠"}], inspect=True
         )
-        self.assertEqual(result, (0, []))
+        self.assertEqual(result, (0, ["只读测试"]))
+        self.assertIn("只读测试", output)
         self.assertIn("不要求草稿", output)
 
     def test_native_architecture_invocation(self):
@@ -526,7 +578,7 @@ class StartupProcessTests(unittest.TestCase):
 
 
 class DesktopWaitTests(Isolated):
-    def simulate(self, codes, start=1000, idle=120, step=1):
+    def simulate(self, codes, start=1000, idle=120, step=1, mode="schedule"):
         clock = [start]
 
         def sleep(_):
@@ -544,12 +596,16 @@ class DesktopWaitTests(Isolated):
             patch.object(m.time, "sleep", side_effect=sleep),
             patch.object(m, "probe", side_effect=probe),
         ):
-            result = m.wait_for_start(self.job(), power)
+            result = m.wait_for_start(self.job(mode=mode), power)
             self.assertEqual(result["phase"], "执行中")
             return power
 
     def test_unlocked_immediately(self):
         self.simulate([0])
+
+    def test_readonly_observes_idle_and_reports_remaining_seconds(self):
+        with self.assertRaisesRegex(ValueError, "有效期.*还需 11 秒"):
+            self.simulate([0] * 5, idle=49, step=60, mode="inspect")
 
     def test_unlock_then_continue(self):
         self.simulate([5, 5, 0])
@@ -568,8 +624,13 @@ class DesktopWaitTests(Isolated):
             self.simulate([2])
 
     def test_busy_until_deadline_cancels(self):
-        with self.assertRaisesRegex(ValueError, "有效期"):
+        with self.assertRaisesRegex(ValueError, "有效期.*59/60 秒.*不补发"):
             self.simulate([0] * 5, idle=59, step=60)
+
+    def test_untrusted_idle_rejected(self):
+        for idle in ("inf", "nan", -1):
+            with self.assertRaisesRegex(ValueError, "无法确定用户空闲时间"):
+                self.simulate([0], idle=idle)
 
     def test_wake_before_start(self):
         power = self.simulate([0], start=880, step=60)

@@ -10,8 +10,9 @@ class Parser(argparse.ArgumentParser):
 
 
 HELP = """Codex 自动继续（macOS）
-  无参数                         扫描并选择置顶会话，按北京时间预约
+  无参数                         列出可预约会话，预约后在原终端跟踪至结束
   --foreground / --background    前台等待或交由用户级 launchd 等待
+  --detach                       后台预约成功后立即退出终端跟踪
   --timeout 秒 --interval 秒      有效期、禁用按钮的轮询间隔
   --idle 秒 --wake-before 秒      用户空闲阈值、提前唤醒时间
   --no-notify                    仅本次关闭通知
@@ -58,6 +59,7 @@ def parse(argv):
     bg = parser.add_mutually_exclusive_group()
     bg.add_argument("--foreground", dest="background", action="store_false")
     bg.add_argument("--background", action="store_true")
+    bg.add_argument("--detach", action="store_true")
     parser.set_defaults(background=None)
     for key in ("timeout", "interval", "idle", "wake-before"):
         parser.add_argument("--" + key, type=int)
@@ -69,6 +71,8 @@ def parse(argv):
     if len(flags) != len(set(flags)) or "--" in argv:
         raise ValueError("参数重复或不合法")
     args = parser.parse_args(argv)
+    if args.detach:
+        args.background = True
     if args.reschedule is not None:
         args.mode = "reschedule"
     elif args.worker is not None:
