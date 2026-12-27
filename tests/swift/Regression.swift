@@ -21,10 +21,27 @@ func regressionTests() throws {
     "只接受历史尾部追加")
   try check(history(Node("AXGroup", "对话", sub: "AXLandmarkRegion")) == nil, "空历史不能确认身份")
   var batch = Batch(["甲", "乙"])
+  try check((try? batch.begin("未选中")) == nil, "不在本轮目标中的会话不能提交")
   batch.complete("甲", .waiting)
   try batch.begin("乙")
+  try check((try? batch.begin("乙")) == nil, "结果尚未确认也不能再次提交")
   batch.complete("乙", .confirmed)
   try check(batch.pending == ["甲"] && (try? batch.begin("乙")) == nil, "等待目标独立轮询且不能重复提交")
+  try check(measuredIdle([120, 61], held: false) == 61, "空闲时间以最近一次操作为准")
+  try check(measuredIdle([120], held: true) == 0, "按住按键或鼠标时禁止认定空闲")
+  try check(measuredIdle([120, .nan], held: false) == 0, "部分空闲数据无效时不放行")
+  try check(!draftMatches("继续", expected: "继续", length: 3, rangeText: "继续吧"), "草稿长度冲突禁止发送")
+  try check(!draftMatches("继续", expected: "继续", length: 2, rangeText: "停止"), "草稿范围冲突禁止发送")
+  try check(!draftMatches("\n", expected: "继续", length: 2, rangeText: "继续"), "范围值不能替代空白草稿")
+  try check(draftMatches("继续", expected: "继续", length: 2, rangeText: "继续"), "双重读取匹配")
+  let attached = Node("AXWindow", children: [
+    Node("AXGroup", sub: "AXLandmarkMain", children: [
+      Node("AXGroup", children: [
+        Node("AXTextArea", "随心输入", "继续"), Node("AXButton", "发送"), Node("AXButton", "移除附件")
+      ])
+    ])
+  ])
+  try check((try? ready(attached)) == nil, "纯文字匹配但有附件时拒绝发送")
 
   let sidebarTitle = Node("AXButton", "甲", selected: false)
   let busy = Node("AXGroup", "处理中", sub: "AXApplicationStatus")
@@ -42,6 +59,11 @@ func regressionTests() throws {
   try check(try identity(page) == "甲", "固定应用窗口名按唯一内嵌应用页面及工具栏确认")
   let verified = try matchingRow(page, "甲", pinned: true)
   try check(isBusy(verified), "识别标题按钮兄弟节点中的运行状态")
+  verified.rowContainer = nil
+  try check(isBusy(try matchingRow(page, "甲", pinned: false)), "当前会话模式也检查同一行的运行标记")
+  side.children.append(Node("AXButton", "乙", selected: true))
+  try check((try? identity(page)) == nil, "拒绝与侧栏选中项冲突的当前标题")
+  side.children.removeLast()
   let old = try Target(page, row: verified, messages: hist, pinned: true)
   let changed = try Target(page, row: verified, messages: [digest("新消息")], pinned: true)
   try check(old != changed, "同名会话历史变化拒绝复用")
@@ -58,7 +80,7 @@ func regressionTests() throws {
   side.children.removeLast()
   try check((try? matchingRow(page, "甲", pinned: true)) == nil, "置顶分组消失时绝不降级")
   for (now, elapsed, unchanged) in [
-    (99.0, 0.0, true), (400, 1, true), (101, 300, true), (110, 10, false),
+    (99.0, 0.0, true), (400, 1, true), (101, 300, true), (110, 10, false), (115, 20, true),
   ] {
     try check(
       (try? checkWindow(

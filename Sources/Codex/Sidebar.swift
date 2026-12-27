@@ -195,9 +195,9 @@ func identity(_ root: Node) throws -> String {
   guard side.count == 1 else { throw Failure("会话在侧边栏不唯一，无法安全绑定身份") }
   let titleRows = side[0].all.filter { $0.role == "AXButton" && $0.title == title }
   guard !titleRows.isEmpty else { throw Failure("当前会话标题未出现在侧边栏，无法安全绑定身份") }
-  if titleRows.count == 1 && titleRows[0].selected == false
-    && side[0].all.contains(where: { $0.role == "AXButton" && $0.selected == true })
-  {
+  if side[0].all.contains(where: {
+    $0.role == "AXButton" && $0.selected == true && $0.title != title && isConversationName($0.title)
+  }) {
     throw Failure("选中状态与标题冲突")
   }
   if titleRows.count > 1 {
@@ -250,6 +250,9 @@ func matchingRow(_ page: Node, _ title: String, pinned: Bool) throws -> Node {
   let row = try one(buttons, "标题不存在或重名，无法绑定目标")
   if let inventory = inventory {
     guard inventory.rows.contains(where: { $0 === row }) else { throw Failure("原目标已取消置顶或重名") }
+  } else if let group = row.parent, group.role == "AXGroup", group.title == title {
+    // 当前会话模式不遍历置顶列表，也需检查同一行内与标题并列的运行标记。
+    row.rowContainer = group
   }
   return row
 }

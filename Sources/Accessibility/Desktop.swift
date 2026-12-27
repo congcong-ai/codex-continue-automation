@@ -97,8 +97,18 @@ let inputEvents: [CGEventType] = [
   .otherMouseDragged, .scrollWheel,
 ]
 func idleSeconds() -> Double {
-  inputEvents.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min()
-    ?? 0
+  // 按住鼠标或修饰键不一定持续产生新事件，仍属于正在操作。
+  let flags = CGEventSource.flagsState(.hidSystemState)
+  let held = !flags.intersection([.maskCommand, .maskControl, .maskShift, .maskAlternate]).isEmpty
+    || [CGMouseButton.left, .right, .center].contains {
+      CGEventSource.buttonState(.hidSystemState, button: $0)
+    }
+  let times = inputEvents.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }
+  return measuredIdle(times, held: held)
+}
+func measuredIdle(_ times: [Double], held: Bool) -> Double {
+  guard !held, times.allSatisfy({ $0.isFinite && $0 >= 0 }) else { return 0 }
+  return times.min() ?? 0
 }
 func activity() -> [UInt32] {
   inputEvents.map { CGEventSource.counterForEventType(.hidSystemState, eventType: $0) }

@@ -73,8 +73,9 @@ final class Session {
   }
 
   func open() throws -> Node {
-    if let job = args.job, job.mode == "schedule", idleSeconds() < Double(job.idle) {
-      throw Stop("桌面不再空闲，停止执行")
+    if let job = args.job, job.mode == "schedule" {
+      let idle = idleSeconds()
+      guard idle.isFinite, idle >= Double(job.idle) else { throw Stop("桌面不再空闲，停止执行") }
     }
     try gate.check()
     for key in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
@@ -191,7 +192,7 @@ final class Session {
       title, initial: lightweight, allowDisabledSend: args.mode != "--test",
       capture: { try self.capture(true) })
     let (actual, first, baseline) = try verify(capture(true), title, expected: expected)
-    if args.job == nil {
+    guard let job = args.job else {
       log(
         "目标识别通过，未发送", ["会话": title, "目标": actual.record, "发送按钮可用": first.button.enabled],
         code: "target_ready")
@@ -206,7 +207,7 @@ final class Session {
     try safety()
     guard let input = composer.input.e, let button = composer.button.e,
       read(input, "AXRole") as? String == "AXTextArea", read(input, "AXEnabled") as? Bool == true,
-      exact(read(input, "AXValue") as? String ?? ""),
+      liveDraftMatches(input, expected: composer.input.value),
       read(button, "AXRole") as? String == "AXButton",
       read(button, "AXTitle") as? String == composer.button.title,
       read(button, "AXEnabled") as? Bool == true, let source = try titleSource(finalPage).e,
@@ -214,14 +215,29 @@ final class Session {
     else { throw Failure("提交前最后检查失败") }
     try safety()
     try batch.begin(title)
-    log("准备单次提交", ["会话": title], code: "attempt")
+    try job.requireReceipt(title)
+    let refreshed = try capture(true)
+    let (_, current, messages) = try verify(refreshed, title, expected: bound)
+    guard before == messages, let currentButton = current.button.e, CFEqual(button, currentButton),
+      let currentInput = current.input.e, CFEqual(input, currentInput)
+    else { throw Stop("提交前会话历史或输入区域已变化") }
     try safety()
-    guard exact(read(input, "AXValue") as? String ?? ""),
+    guard liveDraftMatches(input, expected: composer.input.value),
+      read(input, "AXEnabled") as? Bool == true,
       read(button, "AXTitle") as? String == composer.button.title,
       read(button, "AXEnabled") as? Bool == true, read(source, "AXTitle") as? String == title
     else { throw Stop("提交瞬间界面已变化，停止操作") }
-    try gate.check()
-    let result = AXUIElementPerformAction(button, kAXPressAction as CFString)
+    let result = try gate.submit {
+      guard frontmostApplication()?.processIdentifier == app.processIdentifier,
+        let focused = read(ax, "AXFocusedWindow"), CFEqual(focused, window),
+        read(source, "AXTitle") as? String == title,
+        read(input, "AXValue") as? String == composer.input.value,
+        read(button, "AXTitle") as? String == composer.button.title,
+        read(button, "AXEnabled") as? Bool == true
+      else { throw Stop("提交时焦点或会话发生变化，停止操作") }
+      try gate.check()
+      return AXUIElementPerformAction(button, kAXPressAction as CFString)
+    }
     log("操作已触发", ["会话": title, "AX返回码": result.rawValue])
     for _ in 0..<12 {
       pause(0.25)

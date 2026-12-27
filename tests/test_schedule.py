@@ -291,18 +291,66 @@ class ExecutionTests(Isolated):
 
     def test_failure_and_uncertainty_are_propagated_without_retry(self):
         for code in (2, 3, 4, 6):
+            targets = [target(), target("目标乙")]
+            job = self.job(phase="执行中", pid=os.getpid(), targets=targets)
+            results = {item["title"]: "未发送" for item in targets}
 
             def simulate(args, timeout, consume, code=code):
                 self.assertEqual(args, ["--execute", "测试预约"])
-                consume({"event": "summary", "已确认提交数": 0, "跳过数": 0, "不确定数": int(code == 4)})
+                if code in (4, 6):
+                    nonce = str(m.uuid.uuid4())
+                    receipt = consume(dict(event="attempt", 会话="目标甲", run=job["id"], nonce=nonce))
+                    self.assertEqual(receipt, f"测试预约 {nonce}")
+                    self.assertEqual(m.db.load(m.db.ACTIVE)["attempts"], ["目标甲"])
+                    consume(dict(event="uncertain" if code == 4 else "confirmed", 会话="目标甲"))
+                else:
+                    consume(dict(event="skipped", 会话="目标甲", 原因="已跳过"))
+                consume(dict(event="skipped", 会话="目标乙", 原因="已跳过"))
+                consume(dict(event="summary", 已确认提交数=int(code == 6),
+                             跳过数=2-int(code in (4, 6)), 不确定数=int(code == 4)))
                 return code
 
             with (
                 patch.object(m.time, "time", return_value=1001),
                 patch.object(m, "events", side_effect=simulate) as run,
             ):
-                self.assertEqual(m.execute(self.job(), {})[0], code)
+                self.assertEqual(m.execute(job, results)[0], code)
                 run.assert_called_once()
+
+    def test_no_receipt_for_replay_or_changed_job(self):
+        for change in (
+            {"attempts": ["目标甲"]}, {"phase": "取消中"}, {"idle": 1},
+            {"mode": "now"}, {"targets": [target("目标乙")]}, {"deadline": 1400},
+        ):
+            job = self.job(phase="执行中", pid=os.getpid())
+            m.db.save(m.db.ACTIVE, dict(job, **change))
+            with patch.object(m.time, "time", return_value=1001), self.assertRaises(ValueError):
+                m.update(job["id"], expected=job, attempt="目标甲")
+
+    def test_unverified_summary_cannot_report_success(self):
+        def fake(args, timeout, consume):
+            consume(dict(event="summary", 已确认提交数=1, 不确定数=0, 跳过数=0))
+            return 0
+
+        with patch.object(m.time, "time", return_value=1001), patch.object(m, "events", side_effect=fake):
+            with self.assertRaisesRegex(ValueError, "汇总"):
+                m.execute(self.job(), {"目标甲": "未发送"})
+
+    def test_recover_uncertain_after_worker_dies(self):
+        job = self.job(phase="执行中", results={"目标甲": "结果不确定，勿重发"})
+        with m.db.transaction():
+            self.assertIsNone(m.db.active())
+        report = m.db.load(m.db.HISTORY / (job["id"] + ".json"))
+        self.assertEqual(report["code"], 4)
+        self.assertIn("勿重发", report["phase"])
+
+    def test_cancel_during_handoff_prevents_worker_claim(self):
+        job = self.job(phase="启动中", pid=0, created=m.time.time())
+        m.db.modify(job["id"])
+        self.assertFalse(m.db.ACTIVE.exists())
+        with self.assertRaises(ValueError):
+            m.worker(job["id"])
+        self.assertEqual(m.db.load(m.db.HISTORY / (job["id"] + ".json"))["code"], 130)
 
     def test_preflight_happens_before_time_input(self):
         calls = []
@@ -380,6 +428,16 @@ class PreflightTests(unittest.TestCase):
     def test_duplicate_evidence_rejected(self):
         with self.assertRaises(ValueError):
             self.check([{"事件": "目标识别通过，未发送", "会话": "甲"}] * 2)
+
+    def test_aliases_of_same_id_are_both_skipped(self):
+        uid = str(m.uuid.uuid4())
+        rows = [
+            dict(事件="目标识别通过，未发送", 会话=name, 目标=dict(target(name), id=identifier))
+            for name, identifier in [("甲", uid), ("乙", uid.upper()), ("丙", str(m.uuid.uuid4()))]
+        ]
+        result, output, _ = self.check(rows)
+        self.assertEqual(result, (0, ["丙"]))
+        self.assertIn("跳过 2 个", output)
 
     def test_ready_targets_are_unique_and_unready_targets_excluded(self):
         result, output, _ = self.check(
@@ -639,6 +697,15 @@ class DesktopWaitTests(Isolated):
             [("-i", True), ("-d", False), ("-d", True), ("-d", True)],
         )
 
+    def test_clock_rollback_before_start_cannot_postpone_deadline(self):
+        with (
+            patch.object(m.time, "time", side_effect=[990, 990, 979]),
+            patch.object(m.time, "monotonic", side_effect=[10, 11]),
+            patch.object(m.time, "sleep"),
+            self.assertRaisesRegex(ValueError, "时钟回拨"),
+        ):
+            m.wait_for_start(self.job(), Mock())
+
     def test_probe_timeout(self):
         with (
             patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["desktop"], 10)),
@@ -648,6 +715,23 @@ class DesktopWaitTests(Isolated):
 
 
 class SafetyTests(Isolated):
+    def test_second_prompt_cannot_reuse_a_parallel_preflight(self):
+        with m.db.preparing():
+            with self.assertRaisesRegex(ValueError, "另一个终端"):
+                with m.db.preparing():
+                    self.fail("并行预检不应进入")
+        with m.db.preparing():
+            self.assertFalse(m.db.ACTIVE.exists())
+
+    def test_switching_diagnostics_are_blocked_during_reservation(self):
+        self.job()
+        with m.db.acquire(), patch.object(m, "events") as events, patch.object(m.subprocess, "run") as run:
+            for option in ("--preflight", "--test"):
+                with patch.object(m.sys, "argv", ["schedule.py", option]), self.assertRaises(ValueError):
+                    m.main()
+            events.assert_not_called()
+            run.assert_not_called()
+
     def test_bad_parameters(self):
         for line in [
             "--run-now --yes",

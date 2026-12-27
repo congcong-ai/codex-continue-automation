@@ -15,6 +15,9 @@ func ready(_ root: Node, allowDisabledSend: Bool = false) throws -> Ready {
     "消息 composer 不唯一")
   guard exact(input.value) else { throw Failure("composer 草稿不是恰好为继续") }
   guard input.enabled else { throw Failure("composer 被禁用或状态无法读取") }
+  if let element = input.e, !liveDraftMatches(element, expected: input.value) {
+    throw Failure("输入框的草稿读取结果不一致")
+  }
   var parent = input.parent
   var scope: Node?
   while let p = parent, p !== main {
@@ -27,6 +30,7 @@ func ready(_ root: Node, allowDisabledSend: Bool = false) throws -> Ready {
     parent = p.parent
   }
   guard let scope = scope else { throw Failure("composer 周围没有可确认的发送按钮") }
+  guard !scope.all.contains(where: hasAttachment) else { throw Failure("发送区域包含附件，跳过") }
   guard !scope.all.contains(where: { $0.role == "AXButton" && stopNames.contains($0.title) }) else {
     throw Failure("会话正在执行或显示排队按钮")
   }
@@ -73,7 +77,39 @@ func waitForReadyTarget(
   return try ready(page, allowDisabledSend: allowDisabledSend)
 }
 
-// 仅在只读诊断中对照同一输入框的两个 AX 接口。范围内容不记录，也不用于放行发送。
+func hasAttachment(_ node: Node) -> Bool {
+  if node.role == "AXAttachment" { return true }
+  guard node.role == "AXButton" else { return false }
+  let name = node.title.lowercased()
+  return ["移除附件", "删除附件", "移除文件", "移除图片", "remove attachment", "remove file", "remove image"]
+    .contains(where: { name.hasPrefix($0) })
+}
+
+// 范围接口只用于否决冲突，不能用它替代 AXValue，也不记录正文。
+func textInRange(_ element: AXUIElement, length: Int) -> String? {
+  guard length > 0, length <= 32 else { return nil }
+  var range = CFRange(location: 0, length: length)
+  var raw: CFTypeRef?
+  guard let value = AXValueCreate(.cfRange, &range),
+    AXUIElementCopyParameterizedAttributeValue(
+      element, kAXStringForRangeParameterizedAttribute as CFString, value, &raw) == .success
+  else { return nil }
+  return raw as? String
+}
+
+func draftMatches(_ text: String, expected: String, length: Int?, rangeText: String?) -> Bool {
+  exact(text) && text == expected && (length == nil || length == text.utf16.count)
+    && (rangeText == nil || rangeText == text)
+}
+
+func liveDraftMatches(_ input: AXUIElement, expected: String) -> Bool {
+  guard let text = read(input, "AXValue") as? String else { return false }
+  let length = read(input, "AXNumberOfCharacters") as? Int
+  return draftMatches(
+    text, expected: expected, length: length,
+    rangeText: length.flatMap { textInRange(input, length: $0) })
+}
+
 func draftState(_ text: String) -> String {
   if text.isEmpty { return "空字符串" }
   if text.allSatisfy({ $0.isNewline }) { return "仅换行" }
@@ -99,14 +135,7 @@ func composerDiagnostics(_ n: Node) -> [String: Any] {
     return fields
   }
   fields["系统字符数"] = length
-  guard length > 0, length <= 32 else { return fields }
-  var range = CFRange(location: 0, length: length)
-  var raw: CFTypeRef?
-  if let value = AXValueCreate(.cfRange, &range),
-    AXUIElementCopyParameterizedAttributeValue(
-      element, kAXStringForRangeParameterizedAttribute as CFString, value, &raw) == .success,
-    let text = raw as? String
-  {
+  if let text = textInRange(element, length: length) {
     fields["范围状态"] = draftState(text)
     fields["范围与值一致"] = text == n.value
   }

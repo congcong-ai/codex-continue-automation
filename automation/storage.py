@@ -147,8 +147,16 @@ def active():
             acquire().close()
         except BlockingIOError:
             return job
-    job["phase"] = "已失效，禁止补发"
-    save(HISTORY / (job["id"] + ".json"), job)
+    # 写完报告、删除活动记录之间若意外退出，不覆盖已完成的报告。
+    report = HISTORY / (job["id"] + ".json")
+    if not report.exists():
+        uncertain = any(r.startswith("结果不确定") for r in job.get("results", {}).values())
+        job.update(
+            phase="执行中断，存在未确认提交，请人工核对，勿重发" if uncertain else "已失效，禁止补发",
+            code=4 if uncertain else 2,
+            ended=time.time(),
+        )
+        save(report, job)
     ACTIVE.unlink()
     return None
 
@@ -161,12 +169,30 @@ def ensure_free():
             )
 
 
+@contextmanager
+def preparing():
+    """防止两个终端分别保留旧预检结果，之后依次提交同一份草稿。"""
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (STATE / "prepare.lock").open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("另一个终端正在预检或选择目标，请先完成或退出该操作") from None
+        ensure_free()
+        yield handle
+
+
 def modify(token, epoch=None):
     with transaction():
         job = active()
         if not job or job["id"] != token:
             raise ValueError("原预约已结束或已更换")
         if epoch is None:
+            if not job["pid"]:
+                job.update(phase="用户取消执行", code=130, ended=time.time())
+                save(HISTORY / (token + ".json"), job)
+                ACTIVE.unlink()
+                return job
             job["phase"] = "取消中"
         else:
             if job["phase"] != "等待中" or job["mode"] == "now" or time.time() >= job["epoch"]:

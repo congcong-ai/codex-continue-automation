@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 FAKE = r"""
-import json, os, sys
+import json, os, sys, uuid
 from pathlib import Path
 home=Path(os.environ['CODEX_CONTINUE_HOME'])
 home.mkdir(exist_ok=True)
@@ -35,7 +35,11 @@ elif args[0]=='--execute':
     with (home/'记录').open('x') as f:
         json.dump(job,f)
     for item in job['targets']:
-        emit('attempt',会话=item['title'])
+        nonce=str(uuid.uuid4())
+        emit('attempt',会话=item['title'],run=job['id'],nonce=nonce)
+        assert sys.stdin.readline().strip()==job['id']+' '+nonce
+        saved=json.loads((home/'state/active.json').read_text())
+        assert saved['results'][item['title']].startswith('结果不确定')
         if job['interval']==99:
             sys.exit(1)
         emit('confirmed',会话=item['title'])

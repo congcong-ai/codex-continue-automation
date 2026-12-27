@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -122,6 +123,7 @@ def events(arguments, timeout, sink, *, preflight_log=False):
         proc = stack.enter_context(
             subprocess.Popen(
                 native_command(*arguments),
+                stdin=subprocess.PIPE if arguments[0] == "--execute" else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -146,7 +148,10 @@ def events(arguments, timeout, sink, *, preflight_log=False):
                     print(line.rstrip(), flush=True)
                     continue
                 if isinstance(row, dict) and row.get("version") == 1:
-                    sink(row)
+                    receipt = sink(row)
+                    if receipt is not None:
+                        proc.stdin.write(receipt + "\n")
+                        proc.stdin.flush()
             code = proc.wait()
         finally:
             timer.cancel()
@@ -189,6 +194,10 @@ def preflight(inspect=False, filters=()):
                 raise ValueError("预检目标凭据不完整或重复")
             if set(target) - {"title", "pinned", "fingerprint", "id"}:
                 raise ValueError("拒绝在预约中存储未知字段")
+            if "id" in target:
+                identifier = target["id"]
+                if not isinstance(identifier, str) or str(uuid.UUID(identifier)) != identifier.lower():
+                    raise ValueError("预检会话标识无效")
             candidates.append(target)
             availability[title] = row["发送按钮可用"]
         elif kind in ("skipped", "fatal"):
@@ -244,6 +253,14 @@ def preflight(inspect=False, filters=()):
     if inspect:
         print(f"只读预约会话  {titles[0]}  [不会发送消息]", flush=True)
         return 0, [{"title": titles[0]}], []
+    ids = Counter(t["id"].lower() for t in candidates if "id" in t)
+    for item in candidates.copy():
+        if "id" in item and ids[item["id"].lower()] > 1:
+            candidates.remove(item)
+            skipped.append({"会话": item["title"], "原因": "同一会话 ID 对应多个标题"})
+            print(f"跳过 {item['title']}，同一会话 ID 对应多个标题。")
+    if not candidates:
+        return 3, [], skipped
     print(f"\n检查完成，可预约目标 {len(candidates)} 个，跳过 {len(skipped)} 个。")
     for index, target in enumerate(candidates, 1):
         title = target["title"]
@@ -402,35 +419,62 @@ def probe(option):
         raise ValueError(f"桌面探测超时，已停止执行（{option}）") from None
 
 
-def update(token, **changes):
+def update(token, *, expected=None, attempt=None, **changes):
     with db.transaction():
         job = db.load(db.ACTIVE)
         if job["id"] != token or job["phase"] == "取消中" or job["boot"] != db.boot():
             raise ValueError("预约已取消")
+        if expected is not None:
+            verify_plan(expected, job, executing=attempt is not None)
+        if attempt is not None:
+            attempts = job.setdefault("attempts", [])
+            if attempt in attempts or attempt not in [t["title"] for t in job["targets"]]:
+                raise ValueError("已记录本次尝试或目标未授权，禁止提交")
+            attempts.append(attempt)
         job.update(changes)
         db.save(db.ACTIVE, job)
         return job
 
 
+def verify_plan(original, current, *, executing=False):
+    # 等待时只允许按原有效期改期。执行后连起止时间也必须保持不变。
+    keys = ("id", "mode", "pid", "boot", "targets", "idle", "interval", "config", "submissionProtocol")
+    if any(original.get(k) != current.get(k) for k in keys):
+        raise ValueError("预约目标或冻结配置发生变化，停止执行")
+    if current["deadline"] != current["epoch"] + original["config"]["schedule"]["validitySeconds"]:
+        raise ValueError("预约有效期不匹配")
+    if executing and (
+        current["phase"] != "执行中" or current["epoch"] != original["epoch"]
+        or current["pid"] != os.getpid() or not current["epoch"] <= time.time() < current["deadline"]
+    ):
+        raise ValueError("执行凭据或时间窗口已失效")
+
+
 def wait_for_start(job, power):
     power.set("-i", True)
     last = None
-    limit = None
+    tracked_epoch = limit = None
     while True:
         live = db.load(db.ACTIVE)
         if live["id"] != job["id"] or live["phase"] != "等待中":
             raise ValueError("预约已取消")
+        verify_plan(job, live)
         epoch = live["epoch"]
         now = time.time()
-        if now >= live["deadline"] or (limit is not None and time.monotonic() >= limit):
+        tick = time.monotonic()
+        if tracked_epoch != epoch:
+            tracked_epoch = epoch
+            limit = tick + (live["deadline"] - now)
+        limit = min(limit, tick + (live["deadline"] - now))
+        if now >= live["deadline"] or tick >= limit:
             reason = f"（{last}）" if last else ""
             raise ValueError(f"预约有效期已过{reason}，取消剩余任务，不补发")
+        if live["deadline"] - now > limit - tick + 1:
+            raise ValueError("检测到系统时钟回拨，停止预约，不补发")
         power.set("-d", now >= epoch - live["config"]["schedule"]["wakeBeforeSeconds"])
         if now < epoch:
             message = "等待预约时间 " + format_beijing(epoch)
         else:
-            if limit is None:
-                limit = time.monotonic() + live["deadline"] - now
             desktop = probe("--check-desktop")
             if desktop.returncode == 5 and live["mode"] != "now":
                 message = "等待桌面解锁"
@@ -453,12 +497,16 @@ def wait_for_start(job, power):
                         latest = db.load(db.ACTIVE)
                         if latest["id"] != job["id"] or latest["phase"] != "等待中":
                             raise ValueError("预约已取消")
+                        verify_plan(job, latest)
                         if latest["epoch"] != epoch:
-                            limit = None
                             continue
-                        if not epoch <= time.time() < latest["deadline"] or time.monotonic() >= limit:
+                        started, start_tick = time.time(), time.monotonic()
+                        if (
+                            not epoch <= started < latest["deadline"] or start_tick >= limit
+                            or latest["deadline"] - started > limit - start_tick + 1
+                        ):
                             raise ValueError("预约时间窗口已失效")
-                        latest.update(phase="执行中", progress="已开始执行", started=time.time())
+                        latest.update(phase="执行中", progress="已开始执行", started=started)
                         db.save(db.ACTIVE, latest)
                         return latest
         if last != message:
@@ -486,15 +534,32 @@ def execute(job, results):
         raise ValueError("未知任务类型，拒绝执行")
     counts = {}
     errors = []
+    attempted, finished = set(), set()
 
     def consume(row):
         event = row["event"]
         title = row.get("会话")
         if event == "summary":
+            if counts:
+                raise ValueError("重复的执行汇总，停止执行")
             counts.update(row)
         elif event == "fatal":
             errors.append(row["原因"])
-        elif title in results:
+        elif event in ("attempt", "uncertain", "confirmed", "skipped", "waiting"):
+            if title not in results or title in finished or counts or errors:
+                raise ValueError("执行事件与预约目标或当前状态不匹配")
+            if event == "attempt":
+                nonce = row.get("nonce")
+                if (
+                    title in attempted or row.get("run") != job["id"]
+                    or not isinstance(nonce, str) or str(uuid.UUID(nonce)) != nonce.lower()
+                ):
+                    raise ValueError("重复提交或缺少有效的单次提交凭据")
+                attempted.add(title)
+            elif (event in ("confirmed", "uncertain")) != (title in attempted):
+                raise ValueError("提交事件顺序异常，停止执行")
+            if event not in ("attempt", "waiting"):
+                finished.add(title)
             if event in ("attempt", "uncertain"):
                 results[title] = "结果不确定，请人工核对，勿重发"
             elif event == "confirmed":
@@ -503,12 +568,15 @@ def execute(job, results):
                 results[title] = "跳过，" + row["原因"]
             elif event == "waiting":
                 results[title] = "发送按钮禁用，未发送"
-            else:
-                return
             message = f"{title}  正在提交" if event == "attempt" else f"{title}  {results[title]}"
+            # 先原子保存，再通过本次子进程的管道放行一次。中断后保留不确定标记。
+            update(
+                job["id"], expected=job, attempt=title if event == "attempt" else None,
+                progress=message, results=results,
+            )
             print(message, flush=True)
-            # 一旦进入尝试阶段，即使进程中断也保留不确定标记。
-            update(job["id"], progress=message, results=results)
+            if event == "attempt":
+                return f"{job['id']} {nonce}"
 
     duration = job["deadline"] - time.time()
     if duration <= 0:
@@ -521,6 +589,14 @@ def execute(job, results):
                     results[title] = "结果不确定，执行进程异常退出，请勿重发"
         return 2, (errors or ["执行进程异常退出，请核对界面历史"])[-1]
     confirmed, uncertain, skipped = (counts[k] for k in ("已确认提交数", "不确定数", "跳过数"))
+    if (
+        confirmed != sum(s.startswith("已确认") for s in results.values())
+        or uncertain != sum(s.startswith("结果不确定") for s in results.values())
+        or confirmed + uncertain + skipped != len(results)
+        or counts.get("已尝试数", len(attempted)) != len(attempted)
+        or (code == 0 and (not confirmed or skipped or uncertain or errors))
+    ):
+        raise ValueError("执行汇总与逐会话记录不符，请人工核对，勿重发")
     label = {0: "全部成功", 2: "整轮停止", 3: "全部跳过", 4: "需要人工核对，勿重发", 6: "部分成功"}.get(
         code, "执行异常"
     )
@@ -547,7 +623,7 @@ def worker(token):
             raise ValueError("执行进程缺少辅助功能权限，请检查系统设置中的辅助功能授权")
         if job["mode"] != "now":
             log("已预约一次执行", 预约时间=format_beijing(job["epoch"]), 目标数量=len(job["targets"]))
-        job = update(token, phase="等待中")
+        job = update(token, expected=job, phase="等待中")
         job = wait_for_start(job, power)
         log("实际开始执行", 预约时间=format_beijing(job["epoch"]))
         code, message = execute(job, results)
@@ -603,7 +679,7 @@ def launch(job):
         raise
 
 
-def create(args, config, items):
+def create(args, config, items, *, preparation=None):
     mode = {"run_now": "now", "schedule_inspect": "inspect"}.get(args.mode, "schedule")
     if not items:
         raise ValueError("未选中目标")
@@ -621,6 +697,7 @@ def create(args, config, items):
         "id": token,
         "boot": db.boot(),
         "mode": mode,
+        "submissionProtocol": 1,
         "pid": 0,
         "phase": "启动中",
         "targets": items,
@@ -635,6 +712,8 @@ def create(args, config, items):
         if db.active():
             raise ValueError("已有预约或正在执行，禁止重复创建")
         db.save(db.ACTIVE, job)
+    if preparation is not None:
+        preparation.close()
     if mode != "now" and config["runtime"]["background"]:
         # 交接完成后，终端中断或输出失败都不能触发启动失败清理。
         current = launch(job)
@@ -677,13 +756,15 @@ def main():
                 )
     if args.mode in ("status", "cancel", "follow", "reschedule", "history"):
         return management(args)
+    if args.mode == "test":
+        with db.preparing():
+            return subprocess.run(native_command("--test", *cli.targets(args)), check=False).returncode
     if args.mode in (
         "check_permissions",
         "request_permissions",
         "check_desktop",
         "self_test",
         "inspect",
-        "test",
     ):
         return subprocess.run(
             native_command("--" + args.mode.replace("_", "-"), *cli.targets(args)), check=False
@@ -697,8 +778,11 @@ def main():
                     value = "开启" if value else "关闭"
                 print(f"  {db.LABELS[key]}  {value}")
         return 0
-    if args.mode != "preflight":
-        db.ensure_free()
+    with db.preparing() as preparation:
+        return prepare(args, config, preparation)
+
+
+def prepare(args, config, preparation):
     os.environ["CODEX_CONTINUE_RUN"] = str(uuid.uuid4())
     print("Codex 自动继续  " + os.environ.get("CODEX_CONTINUE_MACHINE", ""))
     if (
@@ -712,7 +796,7 @@ def main():
         if args.mode == "preflight":
             print("检查结束，未建立预约、未发送消息。")
         return code
-    return create(args, config, items)
+    return create(args, config, items, preparation=preparation)
 
 
 def interrupt(*_):
