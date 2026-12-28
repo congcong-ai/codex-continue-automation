@@ -163,9 +163,15 @@ final class Session {
     if (try? identity(page)) != title {
       guard !args.current else { throw Failure("当前会话已变化") }
       try press(row)
+      var checkedBanner = false
       for _ in 0..<5 {
         pause(0.35)
         page = try capture(false)
+        if !checkedBanner, hasConversationBanner(page, title) {
+          checkedBanner = true
+          page = try capture(true)
+          if isOrdinaryChat(page, title) { throw Failure(ordinaryChatReason) }
+        }
         if (try? identity(page)) == title { break }
       }
     }
@@ -300,11 +306,13 @@ final class Session {
               log("结果不确定，不重发", ["会话": title], code: "uncertain")
             } else {
               batch.complete(title, .skipped)
+              let reason = error.description == ordinaryChatReason ? "non_codex"
+                : (error.description == "composer 草稿不是恰好为继续" ? "draft" : "ineligible")
               log(
                 "跳过",
                 [
                   "会话": title, "原因": error.description,
-                  "reason": error.description == "composer 草稿不是恰好为继续" ? "draft" : "ineligible",
+                  "reason": reason,
                 ], code: "skipped")
             }
           }

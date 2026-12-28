@@ -21,6 +21,9 @@ from automation.macos import Power, background_permission, bootstrap, notificati
 
 BASE = Path(__file__).resolve().parent
 BEIJING = dt.timezone(dt.timedelta(hours=8), "北京时间")
+# 只在预约尚未到点时吸收小幅校时。有效期内沿用更严格的回拨保护。
+PRESTART_CORRECTION_SECONDS = 10.0
+CLOCK_TOLERANCE_SECONDS = 1.0
 
 
 def format_beijing(epoch, *, seconds=False):
@@ -203,7 +206,7 @@ def preflight(inspect=False, filters=()):
         elif kind in ("skipped", "fatal"):
             if kind == "skipped":
                 skipped.append(row)
-                if row.get("reason") == "draft":
+                if row.get("reason") in ("draft", "non_codex"):
                     return
             reason = row["原因"]
             print(f"\n{row.get('会话', '启动检查')}  {reason}\n{recovery_hint(reason)}", flush=True)
@@ -246,6 +249,8 @@ def preflight(inspect=False, filters=()):
             print(
                 f"已检查 {len(skipped)} 个会话，均未检测到恰好为「继续」的未发送草稿。聊天历史中的「继续」不算草稿。"
             )
+        elif code == 3 and skipped and all(r.get("reason") in ("draft", "non_codex") for r in skipped):
+            print("没有合格的 Codex 草稿。普通 ChatGPT 对话不会参与预约。")
         elif code == 3:
             print("请先处理上方异常，或检查置顶列表是否为空。")
         log("预约未建立", 原因="没有可预约目标" if code == 3 else "启动检查未通过", 返回码=code or 2)
@@ -262,6 +267,9 @@ def preflight(inspect=False, filters=()):
     if not candidates:
         return 3, [], skipped
     print(f"\n检查完成，可预约目标 {len(candidates)} 个，跳过 {len(skipped)} 个。")
+    ordinary = sum(r.get("reason") == "non_codex" for r in skipped)
+    if ordinary:
+        print(f"跳过的目标中有 {ordinary} 个普通 ChatGPT 对话，仅处理 Codex 会话。")
     for index, target in enumerate(candidates, 1):
         title = target["title"]
         state = (
@@ -454,6 +462,7 @@ def wait_for_start(job, power):
     power.set("-i", True)
     last = None
     tracked_epoch = limit = None
+    corrected = 0.0
     while True:
         live = db.load(db.ACTIVE)
         if live["id"] != job["id"] or live["phase"] != "等待中":
@@ -462,15 +471,26 @@ def wait_for_start(job, power):
         epoch = live["epoch"]
         now = time.time()
         tick = time.monotonic()
+        projected = tick + (live["deadline"] - now)
         if tracked_epoch != epoch:
             tracked_epoch = epoch
-            limit = tick + (live["deadline"] - now)
-        limit = min(limit, tick + (live["deadline"] - now))
+            limit = projected
+            corrected = 0.0
+        limit = min(limit, projected)
         if now >= live["deadline"] or tick >= limit:
             reason = f"（{last}）" if last else ""
             raise ValueError(f"预约有效期已过{reason}，取消剩余任务，不补发")
-        if live["deadline"] - now > limit - tick + 1:
-            raise ValueError("检测到系统时钟回拨，停止预约，不补发")
+        drift = projected - limit
+        if drift > CLOCK_TOLERANCE_SECONDS:
+            # 北京时间和原单调时钟均尚未到点才可重新对齐。不能把已经开启的
+            # 发送窗口移回等待阶段，也不修改预约时间、截止时间或执行次数。
+            original_start = limit - (live["deadline"] - epoch)
+            if now >= epoch or tick >= original_start or corrected + drift > PRESTART_CORRECTION_SECONDS:
+                raise ValueError(f"检测到系统时钟回拨 {drift:.3f} 秒，停止预约，不补发")
+            corrected += drift
+            limit = projected
+            log("到点前小幅校时，仍按原北京时间等待", 本次回拨秒数=round(drift, 3),
+                累计回拨秒数=round(corrected, 3), 预约时间=format_beijing(epoch))
         power.set("-d", now >= epoch - live["config"]["schedule"]["wakeBeforeSeconds"])
         if now < epoch:
             message = "等待预约时间 " + format_beijing(epoch)
@@ -503,7 +523,7 @@ def wait_for_start(job, power):
                         started, start_tick = time.time(), time.monotonic()
                         if (
                             not epoch <= started < latest["deadline"] or start_tick >= limit
-                            or latest["deadline"] - started > limit - start_tick + 1
+                            or latest["deadline"] - started > limit - start_tick + CLOCK_TOLERANCE_SECONDS
                         ):
                             raise ValueError("预约时间窗口已失效")
                         latest.update(phase="执行中", progress="已开始执行", started=started)

@@ -179,10 +179,31 @@ func limitedTargets(_ requested: [String], _ inventory: Pins) throws -> [String]
   }
   return selected
 }
+func chatToolbars(_ root: Node) -> [Node] {
+  root.all.filter { $0.role == "AXToolbar" && ["聊天工具栏", "Chat toolbar"].contains($0.title) }
+}
+
+// 统一桌面应用的置顶组也包含普通 ChatGPT 对话。顶部横幅只用于判断跳过，
+// 绝不将它作为 Codex 工具栏的替代凭据。
+let ordinaryChatReason = "普通 ChatGPT 对话，不属于 Codex 会话"
+func hasConversationBanner(_ page: Node, _ title: String) -> Bool {
+  guard chatToolbars(page).isEmpty, let source = try? titleSource(page),
+    source.trustedWeb, source.title == title
+  else { return false }
+  let banners = source.all.filter { $0.sub == "AXLandmarkBanner" }
+  return banners.count == 1
+    && banners[0].all.filter { $0.role == "AXPopUpButton" && $0.title == title }.count == 1
+}
+
+func isOrdinaryChat(_ page: Node, _ title: String) -> Bool {
+  guard hasConversationBanner(page, title) else { return false }
+  let inputs = page.all.filter { $0.role == "AXTextArea" }
+  return !inputs.contains { composerNames.contains($0.title) }
+    && inputs.contains { ["询问 ChatGPT", "Ask ChatGPT"].contains($0.title) }
+}
+
 func identity(_ root: Node) throws -> String {
-  let bar = try one(
-    root.all.filter { $0.role == "AXToolbar" && ["聊天工具栏", "Chat toolbar"].contains($0.title) },
-    "当前活动会话工具栏不唯一")
+  let bar = try one(chatToolbars(root), "当前活动会话工具栏不唯一")
   let title = try titleSource(root).title
   // 新版将可编辑的会话标题暴露为弹出按钮，旧版使用静态文本。
   let toolbarNodes = bar.all

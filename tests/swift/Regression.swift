@@ -56,6 +56,21 @@ func regressionTests() throws {
   let web = Node("AXWebArea", "甲", children: [toolbar, side])
   web.trustedWeb = true
   let page = Node("AXWindow", "ChatGPT", children: [web])
+  let banner = Node(
+    "AXGroup", sub: "AXLandmarkBanner",
+    children: [Node("AXGroup", children: [Node("AXPopUpButton", "普通对话")])])
+  let chat = Node("AXWebArea", "普通对话", children: [
+    banner, Node("AXTextArea", "主题"), Node("AXTextArea", "开始写作"),
+    Node("AXTextArea", "询问 ChatGPT", "继续"),
+  ])
+  chat.trustedWeb = true
+  let chatPage = Node("AXWindow", "ChatGPT", children: [chat])
+  try check(isOrdinaryChat(chatPage, "普通对话"), "识别普通 ChatGPT 的横幅和输入区")
+  try check(!isOrdinaryChat(chatPage, "其他会话"), "切换期间不能借用上个页面的横幅")
+  try check((try? identity(chatPage)) == nil, "普通聊天横幅不能替代 Codex 工具栏")
+  chat.children.append(Node("AXTextArea", "和 Codex 一起工作", "继续"))
+  try check(!isOrdinaryChat(chatPage, "普通对话"), "混合输入区不能判定为普通对话")
+  try check((try? identity(chatPage)) == nil, "即使出现 Codex 输入框也不降低身份要求")
   try check(try identity(page) == "甲", "固定应用窗口名按唯一内嵌应用页面及工具栏确认")
   let verified = try matchingRow(page, "甲", pinned: true)
   try check(isBusy(verified), "识别标题按钮兄弟节点中的运行状态")

@@ -82,19 +82,20 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(m.format_beijing(epoch), "2026-10-25 12:40")
 
     def test_system_timezone_cannot_change_beijing_schedule(self):
-        import os
-        import time
-        from unittest.mock import patch
-
-        try:
-            for timezone in ["UTC", "America/Los_Angeles", "Asia/Shanghai"]:
-                with self.subTest(timezone=timezone), patch.dict(os.environ, {"TZ": timezone}):
-                    time.tzset()
-                    epoch, rollover = m.parse_time("12:40", dt.datetime(2026, 10, 25, 8, 57))
-                    self.assertFalse(rollover)
-                    self.assertEqual(m.format_beijing(epoch), "2026-10-25 12:40")
-        finally:
-            time.tzset()
+        # 每个时区单独启动解释器，兼容未提供 time.tzset 的 Python 发行版。
+        script = (
+            "import datetime as dt, schedule as m\n"
+            "epoch, rollover = m.parse_time('12:40', dt.datetime(2026, 10, 25, 8, 57))\n"
+            "print(m.format_beijing(epoch), rollover, int(epoch))"
+        )
+        expected = int(dt.datetime(2026, 10, 25, 4, 40, tzinfo=dt.timezone.utc).timestamp())
+        for timezone in ["UTC", "America/Los_Angeles", "Asia/Shanghai"]:
+            with self.subTest(timezone=timezone):
+                output = subprocess.check_output(
+                    [sys.executable, "-B", "-c", script], cwd=m.BASE,
+                    env=dict(os.environ, TZ=timezone), text=True, timeout=15,
+                )
+                self.assertEqual(output.strip(), f"2026-10-25 12:40 False {expected}")
 
     def test_log_uses_simple_beijing_time(self):
         import contextlib
@@ -400,7 +401,8 @@ class PreflightTests(unittest.TestCase):
                 events.append({**evidence(row["会话"]), **row})
             elif kind == "跳过":
                 events.append(
-                    dict(row, event="skipped", reason="draft" if "草稿" in row["原因"] else "other")
+                    dict(row, event="skipped",
+                         reason=row.get("reason", "draft" if "草稿" in row["原因"] else "other"))
                 )
             elif kind == "失败":
                 events.append(dict(row, event="fatal"))
@@ -499,6 +501,17 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("发送按钮暂不可用，仍允许预约", output)
         self.assertIn("恢复可用后才发送", output)
         self.assertNotIn("预约未建立", output)
+
+    def test_ordinary_chats_are_skipped_without_sidebar_advice(self):
+        ordinary = dict(事件="跳过", 会话="普通对话", 原因="普通 ChatGPT 对话，不属于 Codex 会话",
+                        reason="non_codex")
+        result, output, _ = self.check([ordinary, dict(事件="目标识别通过，未发送", 会话="项目会话")])
+        self.assertEqual(result, (0, ["项目会话"]))
+        self.assertIn("1 个普通 ChatGPT 对话", output)
+        self.assertNotIn("展开侧边栏", output)
+        result, output, _ = self.check([ordinary], code=3)
+        self.assertEqual(result, (3, []))
+        self.assertIn("不会参与预约", output)
 
     def test_success_exit_without_evidence_is_rejected(self):
         result, _, _ = self.check([])
@@ -636,6 +649,49 @@ class StartupProcessTests(unittest.TestCase):
 
 
 class DesktopWaitTests(Isolated):
+    def replay_clock(self, samples):
+        # 每个样本为（系统时间相对预约秒数，单调时钟秒数），使用真实等待逻辑。
+        samples = iter(samples)
+        wall, tick = next(samples)
+
+        def advance(_):
+            nonlocal wall, tick
+            wall, tick = next(samples)
+
+        def probe(option):
+            self.assertGreaterEqual(wall, 0)
+            return Mock(returncode=0, stdout="120")
+
+        with (
+            patch.object(m.time, "time", side_effect=lambda: 1000 + wall),
+            patch.object(m.time, "monotonic", side_effect=lambda: tick),
+            patch.object(m.time, "sleep", side_effect=advance),
+            patch.object(m, "probe", side_effect=probe),
+        ):
+            return m.wait_for_start(self.job(), Mock())
+
+    def test_intel_ntp_adjustment_keeps_beijing_window(self):
+        correction = 4.178643465
+        job = self.replay_clock([
+            (-16920, 0), (-2976, 13944), (-2975 - correction, 13945),
+            (-correction, 16920), (0, 16920 + correction),
+        ])
+        self.assertEqual((job["epoch"], job["started"], job["deadline"]), (1000, 1000, 1300))
+        self.assertIn("到点前小幅校时", self.output.getvalue())
+
+    def test_repeated_clock_adjustments_are_bounded(self):
+        with self.assertRaisesRegex(ValueError, "时钟回拨"):
+            self.replay_clock([(-100, 0), (-103, 1), (-106, 2), (-109, 3)])
+
+    def test_correction_cannot_reopen_or_extend_started_window(self):
+        for sample in [(-3, 11), (1, 15)]:
+            with self.subTest(sample=sample), self.assertRaisesRegex(ValueError, "时钟回拨"):
+                self.replay_clock([(-10, 0), sample])
+
+    def test_expiry_after_ntp_adjustment_never_executes(self):
+        with self.assertRaisesRegex(ValueError, "有效期"):
+            self.replay_clock([(-120, 0), (-123, 1), (300, 424)])
+
     def simulate(self, codes, start=1000, idle=120, step=1, mode="schedule"):
         clock = [start]
 
