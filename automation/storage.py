@@ -4,6 +4,7 @@ import copy
 import fcntl
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -135,24 +136,66 @@ def acquire():
     return lease
 
 
+def worker_running():
+    try:
+        acquire().close()
+    except BlockingIOError:
+        return True
+    return False
+
+
+def wait_clock(deadline):
+    return {"limit": time.monotonic() + (deadline - time.time()), "corrected": 0.0}
+
+
+def can_resume_wait(job):
+    # 启动中的交接及执行阶段各有独立规则。只有尚未到点的等待可以接回。
+    return (
+        job["phase"] == "等待中"
+        and job["mode"] in ("schedule", "inspect")
+        and job["config"]["runtime"]["background"]
+        and "waitClock" in job
+        and 0 <= job.get("waitRestarts", -1) < 3
+        and not job.get("started")
+        and not job.get("attempts")
+        and time.time() < job["epoch"]
+        and time.monotonic() < job["waitClock"]["limit"] - (job["deadline"] - job["epoch"])
+    )
+
+
+def agent_loaded(token):
+    if not re.fullmatch("[0-9a-f-]{36}", token):
+        return False
+    try:
+        return subprocess.run(
+            ["/bin/launchctl", "print", f"gui/{os.getuid()}/local.codex-continue.{token}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+        ).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def active():
-    """调用方持有 transaction。短暂保留正在交接给 launchd 的预约。"""
+    """调用方持有 transaction。保留正在交接和等待 launchd 接管的预约。"""
     if not ACTIVE.exists():
         return None
     job = load(ACTIVE)
-    if job["boot"] == boot():
+    report = HISTORY / (job["id"] + ".json")
+    if job["boot"] == boot() and not report.exists():
         if not job["pid"] and 0 <= time.time() - job["created"] < 30:
             return job
-        try:
-            acquire().close()
-        except BlockingIOError:
+        if worker_running() or (can_resume_wait(job) and agent_loaded(job["id"])):
             return job
     # 写完报告、删除活动记录之间若意外退出，不覆盖已完成的报告。
-    report = HISTORY / (job["id"] + ".json")
     if not report.exists():
         uncertain = any(r.startswith("结果不确定") for r in job.get("results", {}).values())
+        phase = "已失效，禁止补发"
+        if uncertain:
+            phase = "执行中断，存在未确认提交，请人工核对，勿重发"
+        elif job["phase"] == "等待中" and not job.get("started") and not job.get("attempts"):
+            phase = "预约等待中断，未开始执行"
         job.update(
-            phase="执行中断，存在未确认提交，请人工核对，勿重发" if uncertain else "已失效，禁止补发",
+            phase=phase,
             code=4 if uncertain else 2,
             ended=time.time(),
         )
@@ -188,7 +231,7 @@ def modify(token, epoch=None):
         if not job or job["id"] != token:
             raise ValueError("原预约已结束或已更换")
         if epoch is None:
-            if not job["pid"]:
+            if not job["pid"] or not worker_running():
                 job.update(phase="用户取消执行", code=130, ended=time.time())
                 save(HISTORY / (token + ".json"), job)
                 ACTIVE.unlink()
@@ -199,9 +242,12 @@ def modify(token, epoch=None):
                 raise ValueError("仅可修改尚未到点的预约")
             if epoch <= time.time():
                 raise ValueError("新时间必须在未来")
+            deadline = epoch + job["config"]["schedule"]["validitySeconds"]
+            if epoch != job["epoch"] and "waitClock" in job:
+                job["waitClock"] = wait_clock(deadline)
             job.update(
                 epoch=epoch,
-                deadline=epoch + job["config"]["schedule"]["validitySeconds"],
+                deadline=deadline,
                 progress="已修改预约时间",
             )
         save(ACTIVE, job)

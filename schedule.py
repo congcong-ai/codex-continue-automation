@@ -92,6 +92,8 @@ def recovery_hint(reason):
         return "等待正在操作界面的实例结束，再重新运行；不要同时启动多个执行任务。"
     if "不可写" in reason:
         return f"检查项目和 logs 目录的所有者及写入权限：{BASE}。"
+    if "AXApplication" in reason:
+        return "重新登录后，打开 Codex 主窗口并运行 ./codex-continue.sh --preflight 复查。"
     if "前台" in reason or "焦点" in reason:
         return "保持 Codex 在前台；检查及执行期间不要切换应用。程序不会自动抢回焦点。"
     if "进程" in reason:
@@ -472,10 +474,11 @@ def wait_for_start(job, power):
         now = time.time()
         tick = time.monotonic()
         projected = tick + (live["deadline"] - now)
+        checkpoint = live.get("waitClock")
         if tracked_epoch != epoch:
             tracked_epoch = epoch
-            limit = projected
-            corrected = 0.0
+            limit = checkpoint["limit"] if checkpoint else projected
+            corrected = checkpoint["corrected"] if checkpoint else 0.0
         limit = min(limit, projected)
         if now >= live["deadline"] or tick >= limit:
             reason = f"（{last}）" if last else ""
@@ -489,6 +492,20 @@ def wait_for_start(job, power):
                 raise ValueError(f"检测到系统时钟回拨 {drift:.3f} 秒，停止预约，不补发")
             corrected += drift
             limit = projected
+        if checkpoint and (
+            corrected != checkpoint["corrected"]
+            or checkpoint["limit"] - limit > CLOCK_TOLERANCE_SECONDS
+        ):
+            with db.transaction():
+                latest = db.load(db.ACTIVE)
+                if latest["id"] != job["id"] or latest["phase"] != "等待中":
+                    raise ValueError("预约已取消")
+                verify_plan(job, latest)
+                if latest["epoch"] != epoch:
+                    continue
+                latest["waitClock"] = {"limit": limit, "corrected": corrected}
+                db.save(db.ACTIVE, latest)
+        if drift > CLOCK_TOLERANCE_SECONDS:
             log("到点前小幅校时，仍按原北京时间等待", 本次回拨秒数=round(drift, 3),
                 累计回拨秒数=round(corrected, 3), 预约时间=format_beijing(epoch))
         power.set("-d", now >= epoch - live["config"]["schedule"]["wakeBeforeSeconds"])
@@ -629,10 +646,15 @@ def execute(job, results):
 def worker(token):
     with db.transaction():
         job = db.active()
-        if not job or job["id"] != token or job["pid"] or job["phase"] != "启动中":
+        if not job or job["id"] != token:
+            raise ValueError("预约无效、已取消或已被领取")
+        resumed = db.can_resume_wait(job)
+        if not resumed and (job["pid"] or job["phase"] != "启动中"):
             raise ValueError("预约无效、已取消或已被领取")
         lease = db.acquire()
         job["pid"] = os.getpid()
+        if resumed:
+            job["waitRestarts"] += 1
         db.save(db.ACTIVE, job)
     os.environ["CODEX_CONTINUE_RUN"] = token
     results = {item["title"]: "未发送" for item in job["targets"]}
@@ -641,9 +663,15 @@ def worker(token):
     try:
         if probe("--check-permissions").returncode:
             raise ValueError("执行进程缺少辅助功能权限，请检查系统设置中的辅助功能授权")
-        if job["mode"] != "now":
-            log("已预约一次执行", 预约时间=format_beijing(job["epoch"]), 目标数量=len(job["targets"]))
-        job = update(token, expected=job, phase="等待中")
+        if resumed:
+            log("已接回后台预约", 预约时间=format_beijing(job["epoch"]), 接管次数=job["waitRestarts"])
+        else:
+            if job["mode"] != "now":
+                log("已预约一次执行", 预约时间=format_beijing(job["epoch"]), 目标数量=len(job["targets"]))
+            changes = {"phase": "等待中"}
+            if "waitRestarts" in job:
+                changes["waitClock"] = db.wait_clock(job["deadline"])
+            job = update(token, expected=job, **changes)
         job = wait_for_start(job, power)
         log("实际开始执行", 预约时间=format_beijing(job["epoch"]))
         code, message = execute(job, results)
@@ -672,7 +700,7 @@ def worker(token):
 def launch(job):
     token = job["id"]
     try:
-        output = bootstrap(token, ["--worker", token])
+        output = bootstrap(token, ["--worker", token], restart_on_failure=True)
         start = time.monotonic()
         while time.monotonic() - start < 15:
             with db.transaction():
@@ -728,13 +756,16 @@ def create(args, config, items, *, preparation=None):
         "idle": settings["idleThresholdSeconds"],
         "interval": settings["pollIntervalSeconds"],
     }
+    background = mode != "now" and config["runtime"]["background"]
+    if background:
+        job["waitRestarts"] = 0
     with db.transaction():
         if db.active():
             raise ValueError("已有预约或正在执行，禁止重复创建")
         db.save(db.ACTIVE, job)
     if preparation is not None:
         preparation.close()
-    if mode != "now" and config["runtime"]["background"]:
+    if background:
         # 交接完成后，终端中断或输出失败都不能触发启动失败清理。
         current = launch(job)
         if current["phase"] not in ("等待中", "执行中"):

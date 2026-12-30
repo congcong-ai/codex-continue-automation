@@ -24,6 +24,13 @@ final class Session {
     ax = AXUIElementCreateApplication(app.processIdentifier)
     AXUIElementSetMessagingTimeout(ax, 1)
   }
+  func hasBoundWindowFocus() -> Bool {
+    guard let window, let focused = readElement(ax, "AXFocusedWindow"),
+      CFEqual(focused, window)
+    else { return false }
+    return read(focused, "AXRole") as? String == "AXWindow"
+  }
+
   func safety() throws {
     try gate.check()
     do {
@@ -31,10 +38,8 @@ final class Session {
       guard !app.isTerminated, AXIsProcessTrusted() else { throw Stop("应用退出或权限失效") }
       if !args.inspect {
         try requireFrontmost(app.processIdentifier)
-        if let window = window {
-          guard let focused = read(ax, "AXFocusedWindow"), CFEqual(focused, window) else {
-            throw Stop("焦点窗口改变")
-          }
+        if window != nil, !hasBoundWindowFocus() {
+          throw Stop("焦点窗口已变化或无法读取")
         }
       }
     } catch { throw Stop("\(error)") }
@@ -72,6 +77,28 @@ final class Session {
     }
   }
 
+  func bindWindow() throws -> AXUIElement {
+    var retries = 6
+    while true {
+      try safety()
+      let focused = readElement(ax, "AXFocusedWindow")
+      let role = focused.flatMap { read($0, "AXRole") as? String }
+      let lists = reportedWindowLists(ax)
+      let listed = focused.map { windowIsListed($0, in: lists) } ?? false
+      let problem = windowFocusProblem(role, listed: listed)
+      if let focused, problem == nil { return focused }
+      guard retries > 0 else {
+        log("焦点窗口诊断", [
+          "焦点角色": role ?? "不可读",
+          "AXWindows 条目数": lists[0].count, "AXChildren 条目数": lists[1].count,
+        ])
+        throw Stop(problem ?? "无法读取 Codex 焦点窗口")
+      }
+      retries -= 1
+      pause(0.3)
+    }
+  }
+
   func open() throws -> Node {
     if let job = args.job, job.mode == "schedule" {
       let idle = idleSeconds()
@@ -84,15 +111,8 @@ final class Session {
     try gate.check()
     if !args.inspect { app.activate() }
     pause(1)
-    try safety()
-    let windows = (read(ax, "AXChildren") as? [AXUIElement] ?? []).filter {
-      read($0, "AXRole") as? String == "AXWindow"
-    }
-    guard let focused = read(ax, "AXFocusedWindow"),
-      let found = windows.first(where: { CFEqual($0, focused) })
-    else { throw Stop("无法可靠识别焦点窗口") }
-    window = found
-    log("运行环境", ["架构": ProcessInfo.processInfo.machineArchitecture, "窗口数": windows.count])
+    window = try bindWindow()
+    log("运行环境", ["架构": ProcessInfo.processInfo.machineArchitecture])
     var page = try capture(false)
     for _ in 0..<4 where !page.all.contains(where: { $0.sub == "AXLandmarkMain" }) {
       pause(0.4)
@@ -235,7 +255,7 @@ final class Session {
     else { throw Stop("提交瞬间界面已变化，停止操作") }
     let result = try gate.submit {
       guard frontmostApplication()?.processIdentifier == app.processIdentifier,
-        let focused = read(ax, "AXFocusedWindow"), CFEqual(focused, window),
+        hasBoundWindowFocus(),
         read(source, "AXTitle") as? String == title,
         read(input, "AXValue") as? String == composer.input.value,
         read(button, "AXTitle") as? String == composer.button.title,

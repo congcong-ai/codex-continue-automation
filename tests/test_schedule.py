@@ -345,6 +345,47 @@ class ExecutionTests(Isolated):
         self.assertEqual(report["code"], 4)
         self.assertIn("勿重发", report["phase"])
 
+    def test_reports_interrupted_wait_without_recording_an_execution(self):
+        job = self.job(phase="等待中", pid=9999)
+        with m.db.transaction():
+            self.assertIsNone(m.db.active())
+        report = m.db.load(m.db.HISTORY / (job["id"] + ".json"))
+        self.assertEqual(report["phase"], "预约等待中断，未开始执行")
+        self.assertEqual(report["code"], 2)
+        self.assertFalse(report.get("started"))
+
+    def test_waiting_worker_is_only_recoverable_before_both_clocks_and_without_attempts(self):
+        waiting = dict(waitRestarts=0, waitClock={"limit": 331, "corrected": 1})
+        with (
+            patch.object(m.db, "agent_loaded", return_value=True),
+            patch.object(m.time, "time", return_value=980),
+            patch.object(m.time, "monotonic", return_value=10),
+        ):
+            job = self.job(**waiting)
+            with m.db.transaction():
+                self.assertEqual(m.db.active(), job)
+            for change in (
+                {"phase": "执行中"}, {"started": 979}, {"attempts": ["目标甲"]},
+                {"waitRestarts": 3}, {"boot": "上次开机"},
+                {"epoch": 980}, {"waitClock": {"limit": 309, "corrected": 1}},
+            ):
+                with self.subTest(change=change):
+                    self.job(**(waiting | change))
+                    with m.db.transaction():
+                        self.assertIsNone(m.db.active())
+                    (m.db.HISTORY / "测试预约.json").unlink()
+
+    def test_cancel_during_waiting_worker_restart_archives_cancellation(self):
+        job = self.job(waitRestarts=0, waitClock={"limit": 350, "corrected": 0})
+        with (
+            patch.object(m.db, "agent_loaded", return_value=True),
+            patch.object(m.time, "time", return_value=980),
+            patch.object(m.time, "monotonic", return_value=10),
+        ):
+            cancelled = m.db.modify(job["id"])
+        self.assertEqual(cancelled["code"], 130)
+        self.assertFalse(m.db.ACTIVE.exists())
+
     def test_cancel_during_handoff_prevents_worker_claim(self):
         job = self.job(phase="启动中", pid=0, created=m.time.time())
         m.db.modify(job["id"])
@@ -682,6 +723,17 @@ class DesktopWaitTests(Isolated):
     def test_repeated_clock_adjustments_are_bounded(self):
         with self.assertRaisesRegex(ValueError, "时钟回拨"):
             self.replay_clock([(-100, 0), (-103, 1), (-106, 2), (-109, 3)])
+
+    def test_waiting_restart_retains_previous_clock_corrections(self):
+        job = self.job(waitClock={"limit": 408, "corrected": 8}, waitRestarts=1)
+        with (
+            patch.object(m.time, "time", return_value=899),
+            patch.object(m.time, "monotonic", return_value=10),
+            patch.object(m, "probe") as probe,
+            self.assertRaisesRegex(ValueError, "时钟回拨"),
+        ):
+            m.wait_for_start(job, Mock())
+        probe.assert_not_called()
 
     def test_correction_cannot_reopen_or_extend_started_window(self):
         for sample in [(-3, 11), (1, 15)]:

@@ -72,7 +72,7 @@ def notification(job, code, results):
         print("系统通知不可用，执行结果已写入报告。")
 
 
-def bootstrap(token, arguments):
+def bootstrap(token, arguments, *, restart_on_failure=False):
     # 仅加载到本次登录的 GUI 域，不写入开机自启目录。
     label = "local.codex-continue." + token
     domain = f"gui/{os.getuid()}"
@@ -83,7 +83,7 @@ def bootstrap(token, arguments):
     agent = {
         "Label": label,
         "RunAtLoad": True,
-        "KeepAlive": False,
+        "KeepAlive": {"SuccessfulExit": False} if restart_on_failure else False,
         "ProcessType": "Interactive",
         "ProgramArguments": [sys.executable, "-B", "-u", str(BASE / "schedule.py"), *arguments],
         "StandardOutPath": str(output),

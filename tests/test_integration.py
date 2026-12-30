@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -120,7 +121,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("取消", self.call("--history"))
 
     @unittest.skipUnless(os.environ.get("CODEX_TEST_LAUNCHD") == "1", "仅在本机显式测试后台跟踪")
-    def test_default_terminal_follows_launchd_to_report(self):
+    def test_default_terminal_follows_launchd_through_waiting_worker_restart(self):
         active = self.home / "state/active.json"
         with subprocess.Popen(
             [sys.executable, "-B", str(self.root / "schedule.py"), "--no-notify"],
@@ -138,6 +139,26 @@ class IntegrationTests(unittest.TestCase):
                     time.sleep(0.1)
                 else:
                     self.fail("后台任务未就绪")
+                first = json.loads(active.read_text())
+                service = f"gui/{os.getuid()}/local.codex-continue.{first['id']}"
+                launch = subprocess.run(
+                    ["/bin/launchctl", "print", service], capture_output=True, text=True,
+                    check=True, timeout=5,
+                ).stdout
+                self.assertIn(f"\tpid = {first['pid']}\n", launch)
+                self.assertIn(str(self.home), launch)
+                os.kill(first["pid"], signal.SIGKILL)
+                self.assertIn("等待中", self.call("--status"))
+                for _ in range(150):
+                    resumed = json.loads(active.read_text())
+                    if resumed["pid"] != first["pid"]:
+                        break
+                    time.sleep(0.1)
+                else:
+                    self.fail("launchd 未接回等待")
+                self.assertEqual(resumed["waitRestarts"], 1)
+                for field in ("id", "epoch", "deadline", "targets", "waitClock"):
+                    self.assertEqual(resumed[field], first[field])
                 # 仅在隔离目录中将模拟任务改到两秒后，不修改系统时钟。
                 self.assertIsNone(proc.poll())
                 subprocess.run(

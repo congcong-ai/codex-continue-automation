@@ -71,6 +71,19 @@ func selfTest() throws {
   } catch let e as Failure {
     try check(!e.description.hasPrefix("测试失败") && focusReads == 2, "重读期间确认其它前台应用时立即拒绝")
   }
+  let focusedReference = AXUIElementCreateApplication(42)
+  let otherReference = AXUIElementCreateApplication(99)
+  try check(
+    windowFocusProblem("AXWindow", listed: windowIsListed(focusedReference, in: [[focusedReference], []])) == nil
+      && windowFocusProblem("AXWindow", listed: windowIsListed(focusedReference, in: [[], [focusedReference]])) == nil,
+    "焦点确认为窗口时可由任一窗口列表核验")
+  try check(
+    windowFocusProblem("AXWindow", listed: windowIsListed(focusedReference, in: [[otherReference], []])) != nil,
+    "窗口列表只有其它窗口时拒绝选择")
+  try check(
+    windowFocusProblem("AXApplication", listed: true)?.contains("重新登录 macOS") == true
+      && windowFocusProblem(nil, listed: false) != nil,
+    "应用对象重复出现在窗口列表时仍拒绝并报告系统异常")
   try check(exact(" \n继续\t") && !exact("继续吧") && !exact(""), "草稿精确匹配")
   let history = Node("AXGroup", "", children: [Node("AXStaticText", "", "继续")])
   do {

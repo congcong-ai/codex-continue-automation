@@ -5,16 +5,40 @@ func read(_ e: AXUIElement, _ key: String) -> CFTypeRef? {
   var v: CFTypeRef?
   return AXUIElementCopyAttributeValue(e, key as CFString, &v) == .success ? v : nil
 }
+func readElement(_ e: AXUIElement, _ key: String) -> AXUIElement? {
+  guard let value = read(e, key), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+  return (value as! AXUIElement)
+}
 // NSWorkspace 在没有常驻事件循环的 CLI 中可能缓存切换前的应用。
 // 所有安全判断都直接查询系统 AX 焦点；读取失败时返回 nil，禁止猜测。
 func frontmostApplication() -> NSRunningApplication? {
-  guard let focused = read(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as String),
-    CFGetTypeID(focused) == AXUIElementGetTypeID()
-  else { return nil }
+  guard let focused = readElement(AXUIElementCreateSystemWide(), "AXFocusedApplication") else { return nil }
   var pid: pid_t = 0
-  guard AXUIElementGetPid(focused as! AXUIElement, &pid) == .success, pid > 0 else { return nil }
+  guard AXUIElementGetPid(focused, &pid) == .success, pid > 0 else { return nil }
   return NSRunningApplication(processIdentifier: pid)
 }
+
+func windowFocusProblem(_ role: String?, listed: Bool) -> String? {
+  switch role {
+  case "AXWindow":
+    return listed ? nil : "无法在 Codex 窗口列表中核验焦点窗口，请关闭临时面板后重试"
+  case "AXApplication":
+    return "macOS 辅助功能返回了应用对象（AXApplication），无法读取 Codex 窗口。请保存工作后重新登录 macOS，再重试"
+  default:
+    return "无法读取 Codex 焦点窗口，请打开主窗口、退出临时面板后重试"
+  }
+}
+
+func reportedWindowLists(_ app: AXUIElement) -> [[AXUIElement]] {
+  ["AXWindows", "AXChildren"].map {
+    read(app, $0) as? [AXUIElement] ?? []
+  }
+}
+
+func windowIsListed(_ focused: AXUIElement, in lists: [[AXUIElement]]) -> Bool {
+  lists.joined().contains { CFEqual($0, focused) }
+}
+
 // CLI 在等待期间也处理系统事件，避免激活通知积压。
 func pause(_ seconds: TimeInterval) {
   RunLoop.current.run(until: Date(timeIntervalSinceNow: seconds))
